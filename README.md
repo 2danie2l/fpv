@@ -24,6 +24,16 @@ Adicione este repositório no app:
 
 Baseado na extensão FreePornVideos de @kerimmkirac.
 
+## All Porn Stream+ (allpornstream.com)
+
+- Página inicial: Novos, Mais vistos hoje / da semana, Mais curtidos do mês, Cenas longas (+45 min) e algumas categorias. Para mudar, edite a lista `mainPage` no começo do `AllPornStream.kt`.
+- Títulos no formato `Site - Atrizes - Título`.
+- Busca:
+  - texto livre (se for o nome exato de uma atriz, estúdio ou categoria, abre os vídeos dela)
+  - `atriz: cory chase`, `estudio: evil angel`, `tag: big tits`
+  - ordem no fim: `#vistos`, `#curtidos`, `#novos`, `#longos` (ex.: `milf #longos`)
+- Mais rápido: baixa a versão compacta das páginas (RSC do Next.js) e, no vídeo, só o começo da página. Os players são testados todos ao mesmo tempo.
+
 ## Atualizar as listas usadas na busca com filtros (tags, estúdios, atrizes)
 
 Na raiz do repositório, com Python 3 instalado:
