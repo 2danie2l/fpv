@@ -1,20 +1,38 @@
 package com.fpvplus.allpornstream
 
+import com.fasterxml.jackson.databind.JsonNode
+import com.fasterxml.jackson.databind.ObjectMapper
 import com.lagradost.api.Log
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
 import com.lagradost.cloudstream3.utils.*
-import org.jsoup.Jsoup
-import org.jsoup.nodes.Document
-import org.jsoup.nodes.Element
-import java.net.URLDecoder
-import java.net.URLEncoder
-import java.text.Normalizer
-import java.util.concurrent.ConcurrentHashMap
-import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import java.net.URLEncoder
+import java.text.Normalizer
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.cancellation.CancellationException
 
+/*
+ * All Porn Stream+  (allpornstream.com) — v2
+ *
+ * POR QUE FICOU MAIS RÁPIDO
+ *  - O site é feito em Next.js. Em vez de baixar a página HTML inteira (~1,4 MB), o plugin pede a versão
+ *    "RSC" da mesma página (cabeçalho "RSC: 1"), que traz os mesmos dados em ~600 KB.
+ *  - Na página do vídeo, os dados do vídeo e os players ficam logo no começo. O plugin lê só até
+ *    pegar o vídeo + os primeiros relacionados e PARA de baixar (~250 KB em vez de 1,4 MB).
+ *  - Os players (Doodstream, Mixdrop, Streamtape, Lulustream...) já vão prontos do load() para o
+ *    loadLinks(): apertar "play" não baixa a página de novo, e todos os players são testados ao mesmo tempo.
+ *  - O link HLS (b-cdn.net) que o site mostra responde "403 Forbidden" fora do player do site,
+ *    então ele NÃO é mais oferecido (antes ele aparecia primeiro e falhava).
+ *  - O site às vezes devolve erro 522 (Cloudflare): cada pedido tenta 2 vezes.
+ */
 class AllPornStream : MainAPI() {
     override var mainUrl        = "https://allpornstream.com"
     override var name           = "All Porn Stream+"
@@ -23,106 +41,135 @@ class AllPornStream : MainAPI() {
     override val hasQuickSearch = false
     override val supportedTypes = setOf(TvType.NSFW)
 
-    // Cada entrada vira um chip E uma seção da home no Kototoro: manter a lista CURTA.
-    // O resto (atrizes, estúdios, outras tags) fica acessível pela busca: "atriz: nome", "tag: nome".
-    private val tagsPopulares = listOf(
-        "european", "tit-worship", "straight-hair", "anal", "twosome-straight", "onlyfans", "living-room"
-    )
-
+    // ================================================================ PÁGINA INICIAL (edite aqui)
+    // Cada linha vira uma seção (e um chip) no Kototoro. Parâmetros que o site aceita em /posts:
+    //   sort     = date (recentes) | views (mais vistos) | rating (mais curtidos) | vazio (relevância)
+    //   date     = day | week | month | year
+    //   duration = under_5m | 5_20m | 20_45m | over_45m
+    //   category = slug da categoria (ex.: big-tits)   actor = slug da atriz   studio = slug do estúdio
     override val mainPage = mainPageOf(
-        *(
-            listOf("$mainUrl/posts" to "Latest") +
-                tagsPopulares.map { slug ->
-                    "$mainUrl/categories/$slug" to "Tag: " + slug.replace('-', ' ').replaceFirstChar { it.uppercase() }
-                }
-            ).toTypedArray()
+        "/posts?sort=date"                         to "Novos",
+        "/posts?sort=views&date=day"               to "Mais vistos hoje",
+        "/posts?sort=views&date=week"              to "Mais vistos da semana",
+        "/posts?sort=rating&date=month"            to "Mais curtidos do mês",
+        "/posts?sort=date&duration=over_45m"       to "Cenas longas (+45 min)",
+        "/posts?sort=views&date=month&category=anal"     to "Anal",
+        "/posts?sort=views&date=month&category=milf"     to "MILF",
+        "/posts?sort=views&date=month&category=lesbian"  to "Lésbicas",
+        "/posts?sort=views&date=month&category=big-tits" to "Seios grandes",
+        "/posts?sort=views&date=month&category=threesome" to "Ménage",
     )
 
-    // ---------------------------------------------------------------- helpers
+    // Quantos vídeos relacionados mostrar na tela do vídeo (mais = carrega um pouco mais devagar)
+    private val qtdRelacionados = 12
 
-    private class Pagina(val itens: List<SearchResponse>, val temProxima: Boolean)
-    private class Fontes(val hls: List<Pair<Int, String>>, val iframes: List<Pair<String, String>>)
-    private class Post(
-        val titulo: String?,
-        val descricao: String?,
-        val duracaoSeg: Int?,
-        val data: String?,
-        val categorias: List<String>,
-        val atores: List<String>,
-        val estudio: String?,
-        val fontes: Fontes
-    )
+    // ================================================================ rede
 
-    // true = mostra o tempo de carregamento no começo da sinopse (teste de lentidão)
-    private val diagnostico = true
-
-    // Só 3 requisições por vez (evita "connection abort" quando o Kototoro pede várias seções juntas)
-    private val limiteRequisicoes = Semaphore(3)
-
-    // Fontes lidas no load() para o loadLinks não baixar a página pesada (~1,8 MB) de novo (5 min)
-    private val cacheFontes = ConcurrentHashMap<String, Pair<Long, Fontes>>()
-    private val validadeCacheMs = 5 * 60 * 1000L
+    private val mapper = ObjectMapper()
+    private val limiteRequisicoes = Semaphore(3)   // no máximo 3 pedidos ao mesmo tempo (o site não aguenta mais)
+    private val marcaCard = "\"data-thumb-id\":\""
+    private val maxPaginas = 100                   // o site não passa da página 100
 
     private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")
 
-    fun String?.createSlug(): String? {
-        return this?.let { Normalizer.normalize(it, Normalizer.Form.NFD).replace(Regex("\\p{M}+"), "") }
-            ?.filter { it.isWhitespace() || it.isLetterOrDigit() }
-            ?.trim()
-            ?.replace("\\s+".toRegex(), "-")
-            ?.lowercase()
-    }
+    private fun absoluta(caminho: String): String =
+        if (caminho.startsWith("http")) caminho else mainUrl + (if (caminho.startsWith("/")) "" else "/") + caminho
 
-    // Página 1 sem "page" (a forma mais segura); páginas seguintes com page=N
-    private fun paginaUrl(base: String, page: Int): String {
-        if (page <= 1) return base
-        return base + (if (base.contains("?")) "&" else "?") + "page=$page"
-    }
+    private fun comPagina(caminho: String, page: Int): String =
+        if (page <= 1) caminho else caminho + (if ('?' in caminho) "&" else "?") + "page=$page"
 
-    // Existe o link "próxima página" na paginação?
-    private fun Document.temProxima(): Boolean =
-        selectFirst("a[aria-label=\"Go to next page\"]") != null
-
-    // As imagens passam por /api/images?src=<URL ORIGINAL CODIFICADA>: usa a URL original
-    private fun urlOriginal(src: String): String? {
-        if (src.isBlank() || src.startsWith("data:")) return null
-        if (src.contains("/api/images")) {
-            val m = Regex("[?&]src=([^&]+)").find(src)
-            if (m != null) {
-                return try {
-                    fixUrlNull(URLDecoder.decode(m.groupValues[1], "UTF-8"))
-                } catch (e: Exception) {
-                    fixUrlNull(src)
+    /**
+     * Baixa a versão RSC (formato interno do Next.js) de uma página do site.
+     * [parar] é chamado a cada pedaço recebido; quando devolve true, o resto da página não é baixado.
+     * Se o RSC falhar 2 vezes, tenta a página HTML normal e extrai dela o mesmo conteúdo.
+     */
+    private suspend fun baixa(caminho: String, parar: ((StringBuilder) -> Boolean)? = null): String {
+        val url = absoluta(caminho)
+        val rsc = url + (if ('?' in url) "&" else "?") + "_rsc=kototoro"
+        var erro: Exception? = null
+        for (tentativa in 1..2) {
+            try {
+                val t = limiteRequisicoes.withPermit {
+                    leCorpo(rsc, mapOf("RSC" to "1"), parar, exigeRsc = true)
                 }
+                if (t != null) return t
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                erro = e
             }
+            delay(700)
         }
-        return fixUrlNull(src)
+        // Plano B: HTML normal (mais pesado), reconstruindo o mesmo conteúdo a partir dele
+        try {
+            val html = limiteRequisicoes.withPermit { leCorpo(url, emptyMap(), null, exigeRsc = false) }
+            if (html != null) return rscDoHtml(html)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            erro = e
+        }
+        throw ErrorLoadingException("O site não respondeu (${erro?.message ?: "erro 522"}). Tente de novo.")
     }
 
-    private fun imagemDe(img: Element): String? {
-        val candidatos = listOf(
-            img.attr("src"),
-            img.attr("data-src"),
-            img.attr("srcset").split(",").firstOrNull()?.trim()?.substringBefore(" ").orEmpty()
-        )
-        for (c in candidatos) {
-            val u = urlOriginal(c)
-            if (u != null) return u
+    private suspend fun leCorpo(
+        url: String,
+        headers: Map<String, String>,
+        parar: ((StringBuilder) -> Boolean)?,
+        exigeRsc: Boolean
+    ): String? {
+        val resp = app.get(url, headers = headers, referer = "$mainUrl/", timeout = 30L)
+        val corpo = resp.okhttpResponse.body
+        try {
+            val tipo = resp.headers["content-type"].orEmpty()
+            if (!resp.isSuccessful) return null
+            if (exigeRsc && !tipo.contains("x-component")) return null   // ex.: página de erro 522
+            val entrada = corpo?.byteStream() ?: return null
+            return withContext(Dispatchers.IO) {
+                val sb = StringBuilder(512 * 1024)
+                val buf = CharArray(32 * 1024)
+                entrada.reader(Charsets.UTF_8).use { r ->
+                    while (true) {
+                        val n = r.read(buf)
+                        if (n < 0) break
+                        sb.append(buf, 0, n)
+                        if (parar != null && parar(sb)) break
+                    }
+                }
+                sb.toString()
+            }
+        } finally {
+            try { corpo?.close() } catch (e: Exception) { /* ignora */ }
         }
-        return null
     }
 
-    // ---------------------------------------------------------------- título: "Site - Atores - Título"
+    // HTML -> junta os pedaços self.__next_f.push([1,"..."]) que contêm o mesmo conteúdo do RSC
+    private val regexPush = Regex("""self\.__next_f\.push\(\[1,"([^"\\]*+(?:\\.[^"\\]*+)*+)"\]\)""")
 
-    private val regexEstudioNoTitulo = Regex("""^\s*\[[^\]]*]\s*""")
-    private val regexDataNoFim = Regex("""\s*/\s*(?:\d{1,2}\.\d{1,2}\.\d{4}|\d{4}-\d{2}-\d{2})\s*\)?\s*$""")
+    private fun rscDoHtml(html: String): String {
+        val sb = StringBuilder(html.length / 2)
+        for (m in regexPush.findAll(html)) sb.append(desescapaJson(m.groupValues[1]))
+        return sb.toString()
+    }
+
+    private fun desescapaJson(s: String): String =
+        if ('\\' !in s) s else try {
+            mapper.readValue("\"$s\"", String::class.java)
+        } catch (e: Exception) {
+            s
+        }
+
+    // ================================================================ título: "Site - Atores - Título"
+
+    private val regexSiteNoTitulo = Regex("""^\s*\[([^\]]*)]\s*""")
+    private val regexDataNoFim = Regex("""\s*/\s*(?:\d{1,2}[.\-/]\d{1,2}[.\-/]\d{4}|\d{4}-\d{2}-\d{2})\s*\)?\s*$""")
     private val regexAtoresETitulo = Regex("""^([^(]*?)\s*\((.+)$""")
 
-    // Formato comum: "[Estúdio] Ator1, Ator2 (Título / data)". Aceita títulos fora do padrão sem quebrar.
+    // Formato comum do site: "[Site] Atriz1, Atriz2 (Título / data)". Títulos fora do padrão não quebram.
     private fun tituloLimpo(original: String): String {
-        val temEstudio = regexEstudioNoTitulo.containsMatchIn(original)
-        var s = original.replace(regexEstudioNoTitulo, "").replace(regexDataNoFim, "").trim()
-        if (temEstudio) {
+        val temSite = regexSiteNoTitulo.containsMatchIn(original)
+        var s = original.replace(regexSiteNoTitulo, "").replace(regexDataNoFim, "").trim()
+        if (temSite) {
             val m = regexAtoresETitulo.find(s)
             if (m != null && m.groupValues[1].isNotBlank()) {
                 var t = m.groupValues[2].trim()
@@ -133,337 +180,381 @@ class AllPornStream : MainAPI() {
         return s.ifBlank { original.trim() }
     }
 
-    private fun montaTitulo(original: String, estudio: String?, atores: List<String>): String {
-        val partes = listOfNotNull(estudio?.trim()) + atores + listOf(tituloLimpo(original))
-        return partes.filter { it.isNotBlank() }.joinToString(" - ").ifBlank { original }
+    private fun siteDoTitulo(original: String): String? =
+        regexSiteNoTitulo.find(original)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotBlank() }
+
+    private fun montaTitulo(original: String, site: String?, atores: List<String>): String {
+        val partes = listOfNotNull(site?.trim()) + atores + listOf(tituloLimpo(original))
+        return partes.filter { it.isNotBlank() }.distinct().joinToString(" - ").ifBlank { original }
     }
 
-    // ---------------------------------------------------------------- cards
+    // "BANG BROS" -> "Bang Bros" (o site manda o nome do estúdio em maiúsculas no card)
+    private fun capitaliza(s: String): String =
+        s.trim().lowercase().split(" ").filter { it.isNotBlank() }
+            .joinToString(" ") { p -> p.replaceFirstChar { it.uppercase() } }
 
-    private fun Element.toSearchResult(): SearchResponse? {
-        try {
-            val caminho = attr("data-href").ifBlank { selectFirst("a[href^=/post/]")?.attr("href").orEmpty() }
-            if (caminho.isBlank()) return null
-            val href = fixUrlNull(caminho) ?: return null
+    // ================================================================ cards (lista de vídeos)
 
-            val original = attr("data-title").ifBlank { selectFirst("h2")?.text().orEmpty() }.trim()
-            if (original.isBlank()) return null
+    private val rxHref       = Regex(""""data-href":"([^"]+)"""")
+    private val rxTitulo     = Regex(""""data-title":"((?:[^"\\]|\\.)*)"""")
+    private val rxCandidato  = Regex(""""candidates":\["((?:[^"\\]|\\.)*)"""")
+    private val rxImagens    = Regex(""""data-images":"((?:[^"\\]|\\.)*)"""")
+    private val rxPrimeiraUrl = Regex("""https?:[^"\\]+""")
+    private val rxAtor       = Regex(""""label-((?:[^"\\]|\\.)+?)-\d+"""")
+    private val rxProdutora  = Regex(""""aria-label":"producer: ((?:[^"\\]|\\.)*)"""")
+    private val rxDuracao    = Regex(""""children":"(\d{1,2}:\d{2}(?::\d{2})?)"""")
 
-            // Estúdio e atores pelos links do card (o nome entre colchetes pode diferir do nome do link)
-            val estudio = selectFirst("a[data-ga-category=thumbnail_studio]")?.let { a ->
-                a.attr("aria-label").removePrefix("producer:").trim().ifBlank { a.text().trim() }
-            }?.takeIf { it.isNotBlank() }
+    /** Lê todos os cards de vídeo de um texto RSC, a partir da posição [inicio]. */
+    private fun leCards(texto: String, inicio: Int = 0, ignorar: String? = null): List<SearchResponse> {
+        val posicoes = ArrayList<Int>()
+        var i = texto.indexOf(marcaCard, inicio)
+        while (i >= 0) {
+            posicoes.add(i)
+            i = texto.indexOf(marcaCard, i + marcaCard.length)
+        }
+        val vistos = HashSet<String>()
+        val lista = ArrayList<SearchResponse>()
+        for ((k, p) in posicoes.withIndex()) {
+            val fim = if (k + 1 < posicoes.size) posicoes[k + 1] else minOf(texto.length, p + 20_000)
+            val r = try {
+                cardDe(texto.substring(p, fim))
+            } catch (e: Exception) {
+                Log.d("APS", "Card ignorado: ${e.message}")
+                null
+            } ?: continue
+            if (r.url == ignorar || !vistos.add(r.url)) continue
+            lista.add(r)
+        }
+        return lista
+    }
 
-            // Cada ator aparece 2x (círculo com iniciais + nome): agrupa pelo link e fica com o texto mais longo
-            val atores = select("a[data-ga-category=thumbnail_actor]")
-                .groupBy { it.attr("href") }
-                .mapNotNull { (_, links) ->
-                    links.map { it.text().trim() }.maxByOrNull { it.length }?.takeIf { it.isNotBlank() }
-                }
+    private fun cardDe(seg: String): SearchResponse? {
+        val caminho = rxHref.find(seg)?.groupValues?.get(1) ?: return null
+        val original = rxTitulo.find(seg)?.groupValues?.get(1)?.let { desescapaJson(it) }?.trim()
+        if (original.isNullOrBlank()) return null
 
-            val img = selectFirst("[data-poster] img") ?: selectFirst("img")
-            val poster = img?.let { imagemDe(it) } ?: return null
+        val poster = rxCandidato.find(seg)?.groupValues?.get(1)?.let { desescapaJson(it) }
+            ?: rxImagens.find(seg)?.groupValues?.get(1)?.let { rxPrimeiraUrl.find(desescapaJson(it))?.value }
 
-            return newMovieSearchResponse(montaTitulo(original, estudio, atores), href, TvType.NSFW) {
-                this.posterUrl = poster
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.d("APS", "Erro em toSearchResult: ${e.message}")
-            return null
+        val atores = rxAtor.findAll(seg).map { desescapaJson(it.groupValues[1]).trim() }
+            .filter { it.isNotBlank() }.distinct().toList()
+        val site = siteDoTitulo(original)
+            ?: rxProdutora.find(seg)?.groupValues?.get(1)?.let { capitaliza(desescapaJson(it)) }
+
+        return newMovieSearchResponse(montaTitulo(original, site, atores), absoluta(caminho), TvType.NSFW) {
+            this.posterUrl = poster
         }
     }
 
-    private suspend fun buscaLista(url: String): Pagina {
-        return try {
-            val doc = limiteRequisicoes.withPermit { app.get(url).document }
-            val itens = doc.select("div[data-thumb-id]").mapNotNull { it.toSearchResult() }.distinctBy { it.url }
-            Pagina(itens, doc.temProxima())
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.d("APS", "Erro ao abrir $url: ${e.message}")
-            Pagina(emptyList(), false)
-        }
+    private class Pagina(val itens: List<SearchResponse>, val temProxima: Boolean)
+
+    private val rxTotal = Regex("""numberOfItems\\?":(\d+)""")
+
+    private suspend fun listaDe(caminho: String, page: Int): Pagina {
+        val pagina = page.coerceAtLeast(1)
+        if (pagina > maxPaginas) return Pagina(emptyList(), false)
+        val texto = baixa(comPagina(caminho, pagina))
+        val itens = leCards(texto)
+        // Total de vídeos (JSON-LD). Só é usado se fizer sentido (maior que a página atual).
+        val total = rxTotal.find(texto)?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it > itens.size }
+        val temProxima = itens.size >= 20 && pagina < maxPaginas &&
+            (total == null || pagina * itens.size < total)
+        return Pagina(itens, temProxima)
     }
 
-    // ---------------------------------------------------------------- home
+    // ================================================================ home
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val url = paginaUrl(request.data, page)
-        val pagina = try {
-            val doc = limiteRequisicoes.withPermit { app.get(url).document }
-            Pagina(doc.select("div[data-thumb-id]").mapNotNull { it.toSearchResult() }.distinctBy { it.url }, doc.temProxima())
+        val r = try {
+            listaDe(request.data, page)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            // Na página 1 o erro aparece pro usuário; depois dela é só "acabou a lista"
-            if (page <= 1) throw e
-            Log.d("APS", "Fim da lista em ${request.data} (página $page): ${e.message}")
-            Pagina(emptyList(), false)
+            if (page <= 1) throw e         // na 1ª página o erro aparece pro usuário
+            Pagina(emptyList(), false)     // depois dela é só "acabou a lista"
         }
-
         return newHomePageResponse(
-            list = HomePageList(name = request.name, list = pagina.itens, isHorizontalImages = true),
-            hasNext = pagina.itens.isNotEmpty() && pagina.temProxima
+            list = HomePageList(name = request.name, list = r.itens, isHorizontalImages = true),
+            hasNext = r.temProxima
         )
     }
 
-    // ---------------------------------------------------------------- busca
+    // ================================================================ busca
+    //
+    //  texto livre ............ busca normal do site (se o texto for o nome exato de uma atriz,
+    //                           estúdio ou categoria, abre direto os vídeos dela/dele)
+    //  atriz: nome ............ vídeos da atriz (mais recentes primeiro)
+    //  estudio: nome .......... vídeos do estúdio
+    //  tag: nome .............. vídeos da categoria
+    //  No fim de qualquer busca dá para pôr a ordem:  "#vistos"  "#curtidos"  "#novos"  "#longos"
+    //  Ex.: "atriz: cory chase #vistos"    "milf #longos"
+
+    private enum class Tipo(val param: String, val chave: String) {
+        ATRIZ("actor", "actors"), ESTUDIO("studio", "producers"), TAG("category", "categories")
+    }
 
     private val regexFiltro = Regex(
-        """^\s*(tags?|categoria|categorias|category|atriz|actress|actor|pornstar|model)\s*:\s*(.+)$""",
+        """^\s*(atriz|atrizes|ator|actress|actor|pornstar|model|modelo|estudio|estúdio|studio|site|produtora|producer|tag|tags|categoria|category)\s*:\s*(.+)$""",
         RegexOption.IGNORE_CASE
     )
-    private val palavrasAtriz = setOf("atriz", "actress", "actor", "pornstar", "model")
+    private val regexOrdem = Regex("""\s#(vistos|curtidos|novos|longos)\s*$""", RegexOption.IGNORE_CASE)
+
+    private fun tipoDe(palavra: String): Tipo = when (palavra.lowercase()) {
+        "estudio", "estúdio", "studio", "site", "produtora", "producer" -> Tipo.ESTUDIO
+        "tag", "tags", "categoria", "category" -> Tipo.TAG
+        else -> Tipo.ATRIZ
+    }
+
+    private fun slugDe(s: String): String =
+        Normalizer.normalize(s, Normalizer.Form.NFD).replace(Regex("\\p{M}+"), "")
+            .lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-')
+
+    private fun normaliza(s: String) = slugDe(s).replace("-", "")
+
+    /** Pergunta ao site (JSON pequeno) o slug certo de uma atriz/estúdio/categoria. */
+    private suspend fun sugestao(termo: String, tipo: Tipo?, exato: Boolean): Pair<Tipo, String>? {
+        val json = try {
+            limiteRequisicoes.withPermit {
+                app.get("$mainUrl/api/search/suggestions?q=${enc(termo)}", referer = "$mainUrl/", timeout = 15L).text
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            return null
+        }
+        val raiz = try { mapper.readTree(json) } catch (e: Exception) { return null }
+        val alvo = normaliza(termo)
+        for (t in (if (tipo != null) listOf(tipo) else Tipo.values().toList())) {
+            val itens = raiz.path(t.chave).toList()
+            val igual = itens.firstOrNull { normaliza(it.path("name").asText()) == alvo || it.path("slug").asText() == slugDe(termo) }
+            val escolhido = igual ?: if (exato) null else itens.firstOrNull()
+            val slug = escolhido?.path("slug")?.asText()?.takeIf { it.isNotBlank() }
+            if (slug != null) return t to slug
+        }
+        return null
+    }
 
     override suspend fun search(query: String, page: Int): SearchResponseList {
-        val pagina = if (page < 1) 1 else page
-
-        // "atriz: nome" -> /actors/<slug>   |   "tag: nome" -> /categories/<slug> (plano B: /posts?category=Nome)
-        val m = regexFiltro.find(query)
-        if (m != null) {
-            val ehAtriz = m.groupValues[1].lowercase() in palavrasAtriz
-            val termo = m.groupValues[2].trim()
-            val slug = termo.createSlug().orEmpty()
-            if (slug.isNotBlank()) {
-                val base = if (ehAtriz) "$mainUrl/actors/$slug" else "$mainUrl/categories/$slug"
-                var r = buscaLista(paginaUrl(base, pagina))
-                if (r.itens.isEmpty() && !ehAtriz) {
-                    r = buscaLista(paginaUrl("$mainUrl/posts?category=${enc(termo)}", pagina))
-                }
-                return newSearchResponseList(r.itens, hasNext = r.temProxima)
-            }
+        var q = query.trim()
+        val ordem = regexOrdem.find(" $q")?.groupValues?.get(1)?.lowercase()
+        if (ordem != null) q = q.replace(regexOrdem, "").trim().ifBlank { q }
+        val extra = when (ordem) {
+            "vistos" -> "&sort=views"
+            "curtidos" -> "&sort=rating"
+            "novos" -> "&sort=date"
+            "longos" -> "&duration=over_45m"
+            else -> ""
         }
 
-        val r = buscaLista(paginaUrl("$mainUrl/posts?search=${enc(query.trim())}", pagina))
+        val m = regexFiltro.find(q)
+        val caminho = if (m != null) {
+            val tipo = tipoDe(m.groupValues[1])
+            val termo = m.groupValues[2].trim()
+            val slug = sugestao(termo, tipo, exato = false)?.second ?: slugDe(termo)
+            "/posts?${tipo.param}=${enc(slug)}" + (if (extra.isEmpty()) "&sort=date" else extra)
+        } else {
+            // Nome exato de atriz/estúdio/categoria? Mostra os vídeos dela/dele em vez da busca por texto.
+            val achado = sugestao(q, null, exato = true)
+            if (achado != null) "/posts?${achado.first.param}=${enc(achado.second)}" + (if (extra.isEmpty()) "&sort=date" else extra)
+            else "/posts?search=${enc(q)}$extra"
+        }
+
+        val r = listaDe(caminho, page)
         return newSearchResponseList(r.itens, hasNext = r.temProxima)
     }
 
-    // ---------------------------------------------------------------- leitura do JSON embutido (Next.js)
+    // ================================================================ página do vídeo
 
-    private val regexPush = Regex("self\\.__next_f\\.push\\(\\[1,\"([^\"\\\\]*+(?:\\\\.[^\"\\\\]*+)*+)\"\\]\\)")
-    private val regexEscape = Regex("""\\(["\\/nrtbf]|u[0-9a-fA-F]{4})""")
-    private val regexTexto = Regex("\"([^\"\\\\]*+(?:\\\\.[^\"\\\\]*+)*+)\"")
-    private val regexNome = Regex("\"item_name\":\"([^\"\\\\]*+(?:\\\\.[^\"\\\\]*+)*+)\"")
-    private val regexIframe = Regex("\"embed_url\":\"([^\"]+)\",\"file_code\":\"[^\"]*\",\"hosting_provider\":\"([^\"]*)\",\"status_code\":(\\d+)")
-    private val regexHls = Regex("\\[\\s*\"?(\\d+)\"?\\s*,\\s*\"([^\"]+)\"\\s*]")
+    private class Fonte(val url: String, val provedor: String)
 
-    // Desfaz as barras de um texto JS/JSON: \" -> "  \\ -> \  \n -> quebra de linha  \uXXXX -> caractere
-    private fun String.desescapa(): String = regexEscape.replace(this) { m ->
-        val g = m.groupValues[1]
-        when {
-            g.startsWith("u") -> g.substring(1).toInt(16).toChar().toString()
-            g == "n" -> "\n"
-            g == "r" -> "\r"
-            g == "t" -> "\t"
-            g == "b" -> "\b"
-            g == "f" -> "\u000C"
-            else -> g
-        }
-    }
+    private class Post(
+        val titulo: String,
+        val descricao: String?,
+        val duracaoSeg: Int?,
+        val data: String?,
+        val categorias: List<String>,
+        val atores: List<Actor>,
+        val estudio: String?,
+        val poster: String?,
+        val views: Long?,
+        val likes: Long?,
+        val fontes: List<Fonte>
+    )
 
-    // Junta todos os pedaços self.__next_f.push([1,"..."]) num texto só (um objeto pode vir dividido em vários)
-    // Otimização: só desescapa a partir do pedaço que tem "initialPost" (a página tem ~1,8 MB, quase tudo é
-    // dado de outros vídeos) e para depois de ~300 KB.
-    private fun juntaFluxo(html: String): String {
-        val sb = StringBuilder()
-        var achou = false
-        for (m in regexPush.findAll(html)) {
-            val bruto = m.groupValues[1]
-            if (!achou) {
-                if (!bruto.contains("initialPost")) continue
-                achou = true
+    // Para de baixar a página do vídeo quando já tem o vídeo + [qtd] relacionados
+    private class ParadaPost(val qtd: Int, val marca: String) : (StringBuilder) -> Boolean {
+        private var desde = 0
+        private var achouPost = false
+        private var cards = 0
+        override fun invoke(sb: StringBuilder): Boolean {
+            if (!achouPost) {
+                val i = sb.indexOf("\"initialPost\"", maxOf(0, desde - 20))
+                if (i < 0) { desde = sb.length; return false }
+                achouPost = true
+                desde = i
             }
-            sb.append(bruto.desescapa())
-            if (sb.length > 300_000) break
-        }
-        if (sb.isNotEmpty()) return sb.toString()
-
-        // Reserva: método completo
-        val partes = regexPush.findAll(html).map { it.groupValues[1].desescapa() }.toList()
-        return if (partes.isEmpty()) html.replace("\\\"", "\"") else partes.joinToString("")
-    }
-
-    // Tira os <script> do HTML antes do Jsoup (eles são quase toda a página e não servem pra ler o resto)
-    private fun semScripts(html: String): String {
-        val sb = StringBuilder(html.length / 4)
-        var i = 0
-        while (true) {
-            val a = html.indexOf("<script", i)
-            if (a < 0) {
-                sb.append(html, i, html.length)
-                break
+            while (true) {
+                val j = sb.indexOf(marca, desde)
+                if (j < 0) break
+                cards++
+                desde = j + marca.length
             }
-            sb.append(html, i, a)
-            val b = html.indexOf("</script>", a)
-            if (b < 0) break
-            i = b + 9
+            desde = maxOf(desde, sb.length - marca.length)
+            return cards > qtd   // o card seguinte já começou, então os [qtd] primeiros estão completos
         }
-        return sb.toString()
     }
 
-    private fun String.campoTexto(chave: String): String? =
-        Regex("\"" + Regex.escape(chave) + "\":\"([^\"\\\\]*+(?:\\\\.[^\"\\\\]*+)*+)\"")
-            .find(this)?.groupValues?.get(1)?.desescapa()
-
-    private fun String.campoNumero(chave: String): Int? =
-        Regex("\"" + Regex.escape(chave) + "\":(\\d+)").find(this)?.groupValues?.get(1)?.toIntOrNull()
-
-    // Pega o bloco {...} ou [...] que vem logo depois de "chave": (respeitando aspas e barras)
-    private fun String.blocoApos(chave: String, abre: Char, fecha: Char): String? {
-        val i = indexOf("\"$chave\":")
-        if (i < 0) return null
-        val depois = i + chave.length + 3
-        val ini = indexOf(abre, depois)
-        if (ini < 0 || substring(depois, ini).isNotBlank()) return null
+    // Pega o objeto {...} que começa em [ini] (respeitando textos entre aspas)
+    private fun objetoEm(s: String, ini: Int): String? {
+        if (ini < 0 || ini >= s.length || s[ini] != '{') return null
         var prof = 0
         var dentro = false
         var esc = false
-        for (k in ini until length) {
-            val c = this[k]
+        for (k in ini until s.length) {
+            val c = s[k]
             if (dentro) {
                 if (esc) esc = false
                 else if (c == '\\') esc = true
                 else if (c == '"') dentro = false
-            } else if (c == '"') {
-                dentro = true
-            } else if (c == abre) {
-                prof++
-            } else if (c == fecha) {
-                prof--
-                if (prof == 0) return substring(ini, k + 1)
+            } else when (c) {
+                '"' -> dentro = true
+                '{' -> prof++
+                '}' -> { prof--; if (prof == 0) return s.substring(ini, k + 1) }
             }
         }
         return null
     }
 
-    private fun lePost(html: String): Post {
-        val fluxo = juntaFluxo(html)
-        val i = fluxo.indexOf("\"initialPost\"")
-        val seg = if (i >= 0) fluxo.substring(i) else fluxo
+    private fun JsonNode?.txt(): String? =
+        this?.takeIf { it.isTextual }?.asText()?.trim()?.takeIf { it.isNotBlank() && it != "\$undefined" }
 
-        val categorias = seg.blocoApos("categories", '[', ']')
-            ?.let { b -> regexTexto.findAll(b).map { it.groupValues[1].desescapa() }.toList() }.orEmpty()
-        val atores = seg.blocoApos("actors", '[', ']')
-            ?.let { b -> regexNome.findAll(b).map { it.groupValues[1].desescapa() }.toList() }.orEmpty()
-        val estudio = seg.blocoApos("producers", '[', ']')
-            ?.let { b -> regexNome.find(b)?.groupValues?.get(1)?.desescapa() }
+    // Textos longos podem vir como referência "$2b": o conteúdo fica numa linha "2b:T<tamanho>,<texto>"
+    private fun resolveRef(valor: String?, texto: String): String? {
+        if (valor == null) return null
+        val id = Regex("""^\$([0-9a-f]+)$""").find(valor)?.groupValues?.get(1) ?: return valor
+        val m = Regex("""(?:^|\n)$id:T([0-9a-f]+),""").find(texto) ?: return null
+        val bytes = m.groupValues[1].toInt(16)
+        val ini = m.range.last + 1
+        var usados = 0
+        var k = ini
+        while (k < texto.length && usados < bytes) {
+            val c = texto[k]
+            usados += when {
+                c.code < 0x80 -> 1
+                c.code < 0x800 -> 2
+                Character.isHighSurrogate(c) -> { k++; 4 }
+                else -> 3
+            }
+            k++
+        }
+        return texto.substring(ini, minOf(k, texto.length)).trim().takeIf { it.isNotBlank() }
+    }
 
-        // Players: HLS direto (lista de [qualidade, url]) + iframes (só status 200, sem repetir)
-        val urls = seg.blocoApos("video_urls", '{', '}') ?: seg
-        val hls = urls.blocoApos("hls", '[', ']')
-            ?.let { b -> regexHls.findAll(b).map { it.groupValues[1].toInt() to it.groupValues[2].desescapa() }.toList() }
-            .orEmpty().distinctBy { it.second }
-        val iframes = regexIframe.findAll(urls)
-            .filter { it.groupValues[3] == "200" }
-            .map { it.groupValues[1].desescapa() to it.groupValues[2] }
-            .distinctBy { it.first }
-            .toList()
+    private val rxOgImage = Regex(""""og:image","content":"([^"]+)"""")
+
+    private fun lePost(texto: String): Post? {
+        val i = texto.indexOf("\"initialPost\":")
+        if (i < 0) return null
+        val bloco = objetoEm(texto, texto.indexOf('{', i)) ?: return null
+        val no = mapper.readTree(bloco)
+
+        val titulo = no["video_title"].txt() ?: return null
+        val atores = no.path("actors").mapNotNull { a ->
+            a["item_name"].txt()?.let { Actor(it, a["item_thumb_url"].txt()) }
+        }.distinctBy { it.name }
+        val estudio = no.path("producers").firstNotNullOfOrNull { it["item_name"].txt() }
+        val categorias = no.path("categories").mapNotNull { it.txt() }
+
+        val urls = no.path("video_urls")
+        val fontes = ArrayList<Fonte>()
+        for (f in urls.path("iframe")) {
+            val u = f["embed_url"].txt() ?: continue
+            val st = f.path("status_code")
+            if (!st.isMissingNode && !st.isNull && st.asInt() != 200) continue   // player fora do ar
+            fontes.add(Fonte(u, f["hosting_provider"].txt() ?: "player"))
+        }
+        if (fontes.isEmpty()) {
+            // Reserva: lista "link" ([["doodstream","https://..."], ...])
+            for (par in urls.path("link")) {
+                val u = par.path(1).txt() ?: continue
+                fontes.add(Fonte(u, par.path(0).txt() ?: "player"))
+            }
+        }
+
+        fun numero(campo: String): Long? = no.path(campo).takeIf { it.isNumber }?.asLong()
 
         return Post(
-            titulo = seg.campoTexto("video_title"),
-            descricao = seg.campoTexto("video_description")?.trim()?.takeIf { it.isNotBlank() },
-            duracaoSeg = seg.campoNumero("video_duration"),
-            data = seg.campoTexto("item_publish_date"),
+            titulo = titulo,
+            descricao = resolveRef(no["video_description"].txt(), texto),
+            duracaoSeg = no.path("video_duration").takeIf { it.isNumber }?.asInt(),
+            data = no["item_publish_date"].txt()?.removePrefix("\$D"),
             categorias = categorias,
-            atores = atores.distinct(),
-            estudio = estudio?.takeIf { it.isNotBlank() },
-            fontes = Fontes(hls, iframes)
+            atores = atores,
+            estudio = estudio,
+            poster = no.path("image_details").firstNotNullOfOrNull { it.txt() }
+                ?: rxOgImage.find(texto)?.groupValues?.get(1),
+            views = numero("views"),
+            likes = numero("like"),
+            fontes = fontes.distinctBy { it.url }
         )
     }
 
-    // ---------------------------------------------------------------- load
-
-    private fun capitaliza(s: String): String =
-        s.trim().split(" ").filter { it.isNotBlank() }.joinToString(" ") { p -> p.replaceFirstChar { it.uppercase() } }
+    private fun milhar(n: Long): String = String.format("%,d", n).replace(',', '.')
 
     override suspend fun load(url: String): LoadResponse {
-        val t0 = System.currentTimeMillis()
-        val html = app.get(url).text
-        val t1 = System.currentTimeMillis()
-        val document = Jsoup.parse(semScripts(html), url)
-        val post = lePost(html)
-        val t2 = System.currentTimeMillis()
-        // DIAGNÓSTICO TEMPORÁRIO: aparece no começo da sinopse. Quando terminar o teste, trocar por false.
-        val diag = if (diagnostico) "Tempo: baixar a página ${t1 - t0} ms (${html.length / 1024} KB) | ler os dados ${t2 - t1} ms" else null
+        val texto = baixa(url, ParadaPost(qtdRelacionados, marcaCard))
+        val post = lePost(texto) ?: throw ErrorLoadingException("Não consegui ler os dados deste vídeo.")
 
-        if (cacheFontes.size > 30) cacheFontes.clear()
-        cacheFontes[url] = System.currentTimeMillis() to post.fontes
+        val site = siteDoTitulo(post.titulo) ?: post.estudio
+        val titulo = montaTitulo(post.titulo, site, post.atores.map { it.name })
 
-        val tituloOriginal = post.titulo?.takeIf { it.isNotBlank() }
-            ?: document.selectFirst("h1")?.text()?.trim()?.takeIf { it.isNotBlank() }
-            ?: document.selectFirst("meta[property=og:title]")?.attr("content")?.trim()
-            ?: "Sem título"
-        val title = montaTitulo(tituloOriginal, post.estudio, post.atores)
-
-        val poster = document.selectFirst("meta[property=og:image]")?.attr("content")?.let { urlOriginal(it) }
-
-        // O Kototoro só mostra "tags": atores + estúdio + categorias (limitadas, pois podem ser ~70)
-        val tags = (post.atores + listOfNotNull(post.estudio) + post.categorias.take(15).map { capitaliza(it) })
-            .filter { it.isNotBlank() }.distinct()
-
-        // O Next.js manda datas como "$D2026-09-19T..." (prefixo $D): tira o prefixo antes de cortar
-        val data = post.data?.removePrefix("\$D")?.take(10)?.takeIf { it.length == 10 && it[4] == '-' && it[7] == '-' }
-        val year = data?.take(4)?.toIntOrNull()
+        val data = post.data?.take(10)?.takeIf { it.length == 10 && it[4] == '-' && it[7] == '-' }
+        val dataBr = data?.let { "${it.substring(8, 10)}/${it.substring(5, 7)}/${it.substring(0, 4)}" }
+        val numeros = listOfNotNull(
+            post.views?.let { "${milhar(it)} visualizações" },
+            post.likes?.let { "${milhar(it)} curtidas" },
+            dataBr?.let { "publicado em $it" }
+        ).joinToString(" · ")
         val plot = listOfNotNull(
-            diag,
-            data?.let { "Published: $it" },
-            post.descricao
+            numeros.ifBlank { null },
+            post.descricao,
+            post.titulo.takeIf { it != post.descricao }   // título original completo do site
         ).joinToString("\n\n").ifBlank { null }
 
-        // Duração em minutos; se vier null, tenta o JSON-LD (PT27M8S)
-        var segundos = post.duracaoSeg
-        if (segundos == null) {
-            val md = Regex("\"duration\"\\s*:\\s*\"PT(?:(\\d+)H)?(?:(\\d+)M)?(?:(\\d+)S)?\"").find(html)
-            if (md != null) {
-                segundos = (md.groupValues[1].toIntOrNull() ?: 0) * 3600 +
-                    (md.groupValues[2].toIntOrNull() ?: 0) * 60 +
-                    (md.groupValues[3].toIntOrNull() ?: 0)
-            }
-        }
-        val minutos = segundos?.takeIf { it > 0 }?.let { (it + 30) / 60 }
+        // Tags: atrizes + estúdio + categorias (limitadas: um vídeo pode ter 70 categorias)
+        val tags = (post.atores.map { it.name } + listOfNotNull(post.estudio) + post.categorias.take(15))
+            .filter { it.isNotBlank() }.distinct()
 
-        // "Related Videos": acha o título da seção e sobe até o bloco que tem cards
-        val relacionados = try {
-            val titulo = document.select("h2, h3").firstOrNull { it.text().contains("Related Videos", ignoreCase = true) }
-            var bloco: Element? = titulo
-            var n = 0
-            while (bloco != null && n < 6 && bloco.select("div[data-thumb-id]").isEmpty()) {
-                bloco = bloco.parent()
-                n++
-            }
-            (bloco?.select("div[data-thumb-id]") ?: document.select("div[data-thumb-id]"))
-                .mapNotNull { it.toSearchResult() }
-                .filter { it.url != url }
-                .distinctBy { it.url }
-                .take(12)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            emptyList()
-        }
+        val iPost = texto.indexOf("\"initialPost\":")
+        val relacionados = leCards(texto, maxOf(0, iPost), ignorar = url).take(qtdRelacionados)
 
-        return newMovieLoadResponse(title, url, TvType.NSFW, url) {
-            this.posterUrl = poster
-            this.year = year
+        // Os players vão junto (o loadLinks não precisa baixar nada de novo)
+        val dados = mapper.writeValueAsString(
+            mapOf("u" to url, "f" to post.fontes.map { listOf(it.url, it.provedor) })
+        )
+
+        return newMovieLoadResponse(titulo, url, TvType.NSFW, dados) {
+            this.posterUrl = post.poster
+            this.year = data?.take(4)?.toIntOrNull()
             this.plot = plot
             this.tags = tags
             this.recommendations = relacionados
-            if (minutos != null) this.duration = minutos
+            post.duracaoSeg?.takeIf { it > 0 }?.let { this.duration = (it + 30) / 60 }
             addActors(post.atores)
         }
     }
 
-    // ---------------------------------------------------------------- links
+    // ================================================================ players
 
-    // Espelhos conhecidos que o CloudStream talvez não reconheça [NÃO TESTADO]: reescreve pro domínio principal
-    private fun espelhoPrincipal(u: String): String? {
+    // Domínios novos que o CloudStream talvez ainda não reconheça: troca pelo domínio conhecido [NÃO TESTADO]
+    private fun espelhoConhecido(u: String): String? {
         val host = Regex("""https?://([^/]+)/""").find(u)?.groupValues?.get(1) ?: return null
+        val h = host.lowercase()
         val novo = when {
-            host.contains("mxdrop") || (host.contains("mixdrop") && host != "mixdrop.ag") -> "mixdrop.ag"
-            host.contains("dsvplay") -> "doodstream.com"
+            h.contains("mxdrop") || (h.contains("mixdrop") && h != "mixdrop.ag") -> "mixdrop.ag"
+            h.contains("dsvplay") || (h.startsWith("dood") && h != "doodstream.com") -> "doodstream.com"
+            h.startsWith("byse") && h != "byse.sx" -> "byse.sx"
+            h.contains("lulu") && h != "lulustream.com" -> "lulustream.com"
             else -> return null
         }
         return u.replace(host, novo).takeIf { it != u }
@@ -475,47 +566,40 @@ class AllPornStream : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val agora = System.currentTimeMillis()
-        val fontes = cacheFontes[data]?.takeIf { agora - it.first < validadeCacheMs }?.second
-            ?: lePost(app.get(data).text).fontes
+        // Itens antigos (salvos antes da v2) têm só o endereço do vídeo: aí baixa a página
+        val fontes: List<Fonte> = if (data.trimStart().startsWith("{")) {
+            val no = mapper.readTree(data)
+            no.path("f").mapNotNull { par -> par.path(0).txt()?.let { Fonte(it, par.path(1).txt() ?: "player") } }
+        } else {
+            lePost(baixa(data, ParadaPost(0, marcaCard)))?.fontes.orEmpty()
+        }
 
-        var achou = false
+        val achou = AtomicBoolean(false)
         val entrega: (ExtractorLink) -> Unit = {
-            achou = true
+            achou.set(true)
             callback(it)
         }
+        val referer = "$mainUrl/"
 
-        // 1) HLS direto (melhor opção, sem extrator). Referer = página do post [precisa conferir no app]
-        for ((qualidade, url) in fontes.hls) {
-            entrega(
-                newExtractorLink(
-                    source = name,
-                    name = "$name HLS",
-                    url = url,
-                    type = ExtractorLinkType.M3U8
-                ) {
-                    this.referer = data
-                    this.quality = qualidade
+        // Todos os players ao mesmo tempo (antes era um de cada vez)
+        coroutineScope {
+            fontes.map { f ->
+                async {
+                    try {
+                        var ok = loadExtractor(f.url, referer, subtitleCallback, entrega)
+                        if (!ok) {
+                            val espelho = espelhoConhecido(f.url)
+                            if (espelho != null) ok = loadExtractor(espelho, referer, subtitleCallback, entrega)
+                        }
+                        if (!ok) Log.d("APS", "Nenhum extrator para ${f.provedor}: ${f.url}")
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.d("APS", "Falha em ${f.provedor}: ${e.message}")
+                    }
                 }
-            )
+            }.awaitAll()
         }
-
-        // 2) Players por iframe (já filtrados: só status 200, sem repetir)
-        for ((embed, provedor) in fontes.iframes) {
-            try {
-                var ok = loadExtractor(embed, data, subtitleCallback, entrega)
-                if (!ok) {
-                    val espelho = espelhoPrincipal(embed)
-                    if (espelho != null) ok = loadExtractor(espelho, data, subtitleCallback, entrega)
-                }
-                if (!ok) Log.d("APS", "Nenhum extrator para $provedor: $embed")
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.d("APS", "Falha em $provedor: ${e.message}")
-            }
-        }
-
-        return achou
+        return achou.get()
     }
 }
