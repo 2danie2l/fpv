@@ -6,6 +6,7 @@ import com.lagradost.api.Log
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
 import com.lagradost.cloudstream3.utils.*
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -16,6 +17,7 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.net.URLEncoder
 import java.text.Normalizer
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.cancellation.CancellationException
 
@@ -41,23 +43,52 @@ class AllPornStream : MainAPI() {
     override val hasQuickSearch = false
     override val supportedTypes = setOf(TvType.NSFW)
 
-    // ================================================================ PÁGINA INICIAL (edite aqui)
-    // Cada linha vira uma seção (e um chip) no Kototoro. Parâmetros que o site aceita em /posts:
+    // ================================================================ MEUS ESTÚDIOS (edite aqui)
+    // Endereço do estúdio no site (allpornstream.com/producers/<endereço>) e o nome que aparece.
+    // Os primeiros [qtdNaInicio] da lista ganham uma seção própria na página inicial.
+    // A seção "Meus estúdios" junta os vídeos mais novos desses mesmos estúdios.
+    // Na busca, digite "meus" para ver todos os estúdios da lista juntos (mais devagar: um pedido por estúdio).
+    private val meusEstudios = listOf(
+        "perv-mom"                  to "PervMom",
+        "family-therapy-xxx"        to "FamilyTherapyXXX",
+        "dad-crush"                 to "Dad Crush",
+        "sis-loves-me"              to "Sis Loves Me",
+        "moms-teach-sex"            to "MomsTeachSex",
+        "step-siblings-caught"      to "StepSiblingsCaught",
+        "my-pervy-family"           to "MyPervyFamily",
+        "bratty-sis"                to "BrattySis",
+        "mom-comes-first"           to "MomComesFirst",
+        "bratty-milf"               to "BrattyMILF",
+        "mom-wants-creampie"        to "MomWantsCreampie",
+        "mom-wants-to-breed"        to "MomWantsToBreed",
+        "family-strokes"            to "FamilyStrokes",
+        "my-family-pies"            to "MyFamilyPies",
+        "family-xxx"                to "FamilyXXX",
+        "my-friends-hot-mom"        to "My Friend's Hot Mom",
+        "cum-swapping-sis"          to "CumSwappingSis",
+        "family-strokes-the-series" to "Family Strokes: The Series",
+        "family-swap"               to "FamilySwap",
+        "moms-family-secrets"       to "MomsFamilySecrets",
+        "moms-boy-toy"              to "MomsBoyToy",
+    )
+    private val qtdNaInicio = 8
+
+    private fun caminhoEstudio(slug: String) = "/posts?studio=$slug&sort=date"
+    private val marcaMeus = "meus-estudios"
+
+    // ================================================================ PÁGINA INICIAL
+    // Cada linha vira uma seção no Kototoro. Parâmetros que o site aceita em /posts:
     //   sort     = date (recentes) | views (mais vistos) | rating (mais curtidos) | vazio (relevância)
     //   date     = day | week | month | year
     //   duration = under_5m | 5_20m | 20_45m | over_45m
     //   category = slug da categoria (ex.: big-tits)   actor = slug da atriz   studio = slug do estúdio
     override val mainPage = mainPageOf(
-        "/posts?sort=date"                         to "Novos",
-        "/posts?sort=views&date=day"               to "Mais vistos hoje",
-        "/posts?sort=views&date=week"              to "Mais vistos da semana",
-        "/posts?sort=rating&date=month"            to "Mais curtidos do mês",
-        "/posts?sort=date&duration=over_45m"       to "Cenas longas (+45 min)",
-        "/posts?sort=views&date=month&category=anal"     to "Anal",
-        "/posts?sort=views&date=month&category=milf"     to "MILF",
-        "/posts?sort=views&date=month&category=lesbian"  to "Lésbicas",
-        "/posts?sort=views&date=month&category=big-tits" to "Seios grandes",
-        "/posts?sort=views&date=month&category=threesome" to "Ménage",
+        *(listOf(marcaMeus to "Meus estúdios (novos)") +
+            meusEstudios.take(qtdNaInicio).map { (slug, nome) -> caminhoEstudio(slug) to nome } +
+            listOf(
+                "/posts?sort=date"            to "Novos (site todo)",
+                "/posts?sort=views&date=week" to "Mais vistos da semana (site todo)",
+            )).toTypedArray()
     )
 
     // Quantos vídeos relacionados mostrar na tela do vídeo (mais = carrega um pouco mais devagar)
@@ -202,10 +233,13 @@ class AllPornStream : MainAPI() {
     private val rxPrimeiraUrl = Regex("""https?:[^"\\]+""")
     private val rxAtor       = Regex(""""label-((?:[^"\\]|\\.)+?)-\d+"""")
     private val rxProdutora  = Regex(""""aria-label":"producer: ((?:[^"\\]|\\.)*)"""")
-    private val rxDuracao    = Regex(""""children":"(\d{1,2}:\d{2}(?::\d{2})?)"""")
+    private val rxDataCard   = Regex(""""dateTime":"([^"]+)"""")
+
+    // Um vídeo da lista + a data de publicação (usada para misturar vários estúdios em ordem)
+    private class Card(val r: SearchResponse, val data: String?)
 
     /** Lê todos os cards de vídeo de um texto RSC, a partir da posição [inicio]. */
-    private fun leCards(texto: String, inicio: Int = 0, ignorar: String? = null): List<SearchResponse> {
+    private fun leCards(texto: String, inicio: Int = 0, ignorar: String? = null): List<Card> {
         val posicoes = ArrayList<Int>()
         var i = texto.indexOf(marcaCard, inicio)
         while (i >= 0) {
@@ -213,7 +247,7 @@ class AllPornStream : MainAPI() {
             i = texto.indexOf(marcaCard, i + marcaCard.length)
         }
         val vistos = HashSet<String>()
-        val lista = ArrayList<SearchResponse>()
+        val lista = ArrayList<Card>()
         for ((k, p) in posicoes.withIndex()) {
             val fim = if (k + 1 < posicoes.size) posicoes[k + 1] else minOf(texto.length, p + 20_000)
             val r = try {
@@ -222,13 +256,13 @@ class AllPornStream : MainAPI() {
                 Log.d("APS", "Card ignorado: ${e.message}")
                 null
             } ?: continue
-            if (r.url == ignorar || !vistos.add(r.url)) continue
+            if (r.r.url == ignorar || !vistos.add(r.r.url)) continue
             lista.add(r)
         }
         return lista
     }
 
-    private fun cardDe(seg: String): SearchResponse? {
+    private fun cardDe(seg: String): Card? {
         val caminho = rxHref.find(seg)?.groupValues?.get(1) ?: return null
         val original = rxTitulo.find(seg)?.groupValues?.get(1)?.let { desescapaJson(it) }?.trim()
         if (original.isNullOrBlank()) return null
@@ -241,19 +275,48 @@ class AllPornStream : MainAPI() {
         val site = siteDoTitulo(original)
             ?: rxProdutora.find(seg)?.groupValues?.get(1)?.let { capitaliza(desescapaJson(it)) }
 
-        return newMovieSearchResponse(montaTitulo(original, site, atores), absoluta(caminho), TvType.NSFW) {
+        val r = newMovieSearchResponse(montaTitulo(original, site, atores), absoluta(caminho), TvType.NSFW) {
             this.posterUrl = poster
         }
+        return Card(r, rxDataCard.find(seg)?.groupValues?.get(1))
     }
 
-    private class Pagina(val itens: List<SearchResponse>, val temProxima: Boolean)
+    private class Pagina(val itens: List<Card>, val temProxima: Boolean)
 
     private val rxTotal = Regex("""numberOfItems\\?":(\d+)""")
+
+    // Guarda por 5 minutos as listas já baixadas. Assim a seção "Meus estúdios" e as seções de
+    // cada estúdio usam o mesmo download, em vez de baixar duas vezes.
+    private class Entrada(val hora: Long, val resultado: CompletableDeferred<Pagina>, val dono: AtomicBoolean)
+    private val guardadas = ConcurrentHashMap<String, Entrada>()
+    private val validade = 5 * 60 * 1000L
 
     private suspend fun listaDe(caminho: String, page: Int): Pagina {
         val pagina = page.coerceAtLeast(1)
         if (pagina > maxPaginas) return Pagina(emptyList(), false)
-        val texto = baixa(comPagina(caminho, pagina))
+        val chave = comPagina(caminho, pagina)
+        val agora = System.currentTimeMillis()
+        val e = guardadas.compute(chave) { _, v ->
+            if (v != null && agora - v.hora < validade) v
+            else Entrada(agora, CompletableDeferred(), AtomicBoolean(false))
+        }!!
+        if (!e.dono.compareAndSet(false, true)) return e.resultado.await()   // outro já está baixando
+        try {
+            val r = baixaLista(chave, pagina)
+            e.resultado.complete(r)
+            return r
+        } catch (ex: Throwable) {
+            guardadas.remove(chave, e)
+            // quem estava esperando recebe um erro comum (não um "cancelado")
+            e.resultado.completeExceptionally(
+                if (ex is CancellationException) Exception("pedido interrompido") else ex
+            )
+            throw ex
+        }
+    }
+
+    private suspend fun baixaLista(caminhoComPagina: String, pagina: Int): Pagina {
+        val texto = baixa(caminhoComPagina)
         val itens = leCards(texto)
         // Total de vídeos (JSON-LD). Só é usado se fizer sentido (maior que a página atual).
         val total = rxTotal.find(texto)?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it > itens.size }
@@ -262,11 +325,31 @@ class AllPornStream : MainAPI() {
         return Pagina(itens, temProxima)
     }
 
+    /** Junta a página [page] de vários estúdios numa lista só, do mais novo para o mais antigo. */
+    private suspend fun misturaEstudios(slugs: List<String>, page: Int): Pagina = coroutineScope {
+        val paginas = slugs.map { slug ->
+            async {
+                try {
+                    listaDe(caminhoEstudio(slug), page)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.d("APS", "Estúdio $slug falhou: ${e.message}")
+                    null      // um estúdio com erro não derruba os outros
+                }
+            }
+        }.awaitAll().filterNotNull()
+        if (paginas.isEmpty()) throw ErrorLoadingException("O site não respondeu. Tente de novo.")
+        val itens = paginas.flatMap { it.itens }.distinctBy { it.r.url }.sortedByDescending { it.data ?: "" }
+        Pagina(itens, paginas.any { it.temProxima })
+    }
+
     // ================================================================ home
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val r = try {
-            listaDe(request.data, page)
+            if (request.data == marcaMeus) misturaEstudios(meusEstudios.take(qtdNaInicio).map { it.first }, page)
+            else listaDe(request.data, page)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -274,7 +357,7 @@ class AllPornStream : MainAPI() {
             Pagina(emptyList(), false)     // depois dela é só "acabou a lista"
         }
         return newHomePageResponse(
-            list = HomePageList(name = request.name, list = r.itens, isHorizontalImages = true),
+            list = HomePageList(name = request.name, list = r.itens.map { it.r }, isHorizontalImages = true),
             hasNext = r.temProxima
         )
     }
@@ -286,6 +369,7 @@ class AllPornStream : MainAPI() {
     //  atriz: nome ............ vídeos da atriz (mais recentes primeiro)
     //  estudio: nome .......... vídeos do estúdio
     //  tag: nome .............. vídeos da categoria
+    //  meus ................... todos os "meus estúdios" juntos, do mais novo para o mais antigo
     //  No fim de qualquer busca dá para pôr a ordem:  "#vistos"  "#curtidos"  "#novos"  "#longos"
     //  Ex.: "atriz: cory chase #vistos"    "milf #longos"
 
@@ -334,7 +418,13 @@ class AllPornStream : MainAPI() {
         return null
     }
 
+    private val palavrasMeus = setOf("meus", "meus estudios", "meus estúdios", "#meus", "favoritos")
+
     override suspend fun search(query: String, page: Int): SearchResponseList {
+        if (query.trim().lowercase() in palavrasMeus) {
+            val r = misturaEstudios(meusEstudios.map { it.first }, page)
+            return newSearchResponseList(r.itens.map { it.r }, hasNext = r.temProxima)
+        }
         var q = query.trim()
         val ordem = regexOrdem.find(" $q")?.groupValues?.get(1)?.lowercase()
         if (ordem != null) q = q.replace(regexOrdem, "").trim().ifBlank { q }
@@ -360,7 +450,7 @@ class AllPornStream : MainAPI() {
         }
 
         val r = listaDe(caminho, page)
-        return newSearchResponseList(r.itens, hasNext = r.temProxima)
+        return newSearchResponseList(r.itens.map { it.r }, hasNext = r.temProxima)
     }
 
     // ================================================================ página do vídeo
@@ -526,7 +616,7 @@ class AllPornStream : MainAPI() {
             .filter { it.isNotBlank() }.distinct()
 
         val iPost = texto.indexOf("\"initialPost\":")
-        val relacionados = leCards(texto, maxOf(0, iPost), ignorar = url).take(qtdRelacionados)
+        val relacionados = leCards(texto, maxOf(0, iPost), ignorar = url).take(qtdRelacionados).map { it.r }
 
         // Os players vão junto (o loadLinks não precisa baixar nada de novo)
         val dados = mapper.writeValueAsString(
