@@ -1,148 +1,128 @@
 // Based on the FreePornVideos extension by @kerimmkirac.
+// Reescrito com base no mapa do site (dez/2026): pedidos "async" do KVS, busca por sugestão,
+// metadados do <head> e estúdios de família na página inicial.
 
 package com.kerimmkirac
 
+import com.fasterxml.jackson.databind.ObjectMapper
 import com.lagradost.api.Log
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
 import com.lagradost.cloudstream3.utils.*
-import org.jsoup.nodes.Document
-import org.jsoup.nodes.Element
-import java.text.Normalizer
-import java.util.concurrent.ConcurrentHashMap
-import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import org.jsoup.Jsoup
+import org.jsoup.nodes.Document
+import org.jsoup.nodes.Element
+import java.net.URLEncoder
+import java.text.Normalizer
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.cancellation.CancellationException
 
 class FreePornVideos : MainAPI() {
-    override var mainUrl              = "https://www.freepornvideos.xxx"
-    override var name                 = "Free Porn Videos+"
-    override val hasMainPage          = true
-    override var lang                 = "en"
-    override val hasQuickSearch       = false
-    override val supportedTypes       = setOf(TvType.NSFW)
+    override var mainUrl        = "https://www.freepornvideos.xxx"
+    override var name           = "Free Porn Videos+"
+    override val hasMainPage    = true
+    override var lang           = "en"
+    override val hasQuickSearch = false
+    override val supportedTypes = setOf(TvType.NSFW)
 
-    // Cada entrada vira uma seção da home E um chip de filtro no Kototoro.
-    // IMPORTANTE: sem nenhum chip selecionado o Kototoro carrega as seções da home, então
-    // esta lista precisa ficar pequena. Tudo que não está aqui continua acessível pela busca
-    // (ver "Busca com filtros" abaixo). As listas de atrizes e sites ficam fora da home porque o
-    // Kototoro mistura todas as seções e os cards de atriz apareciam no meio dos vídeos.
-    private val tagsPopulares = listOf(
-        "milf", "big-tits", "big-ass", "blowjob", "anal", "lesbian", "threesome", "latina",
-        "asian", "ebony", "mature", "creampie", "pov", "jav-uncensored", "amateur", "hardcore",
-        "massage", "cosplay", "interracial", "blonde", "brunette", "redhead", "big-cock", "stepmom"
+    // ================================================================ ESTÚDIOS DE FAMÍLIA (edite aqui)
+    // Endereço do estúdio no site (freepornvideos.xxx/sites/<endereço>/) e o nome que aparece.
+    // - Os primeiros [qtdNaInicio] ganham uma seção própria na página inicial.
+    // - A seção "Família (novos)" junta os vídeos mais novos desses mesmos estúdios.
+    // - Na busca, digite "familia" para ver TODOS os estúdios da lista juntos
+    //   (mais devagar: é um pedido por estúdio).
+    // Para mudar a ordem da página inicial, basta mudar a ordem das linhas.
+    private val estudiosFamilia = listOf(
+        "family-therapy"        to "Family Therapy XXX",
+        "pure-taboo"            to "Pure Taboo",
+        "my-pervy-family"       to "My Pervy Family",
+        "family-strokes"        to "Family Strokes",
+        "perv-mom"              to "Perv Mom",
+        "brattysis"             to "Bratty Sis",
+        "sis-loves-me"          to "Sis Loves Me",
+        "dad-crush"             to "Dad Crush",
+        "my-family-pies"        to "My Family Pies",
+        "step-siblings-caught"  to "Step Siblings Caught",
+        "moms-teach-sex"        to "Moms Teach Sex",
+        "mom-comes-first"       to "Mom Comes First",
+        "family-sinners"        to "Family Sinners",
+        "familyswap"            to "Family Swap",
+        "mom.xxx"               to "MOM XXX",
+        "momswap"               to "Mom Swap",
+        "sis-swap"              to "Sis Swap",
+        "daughter-swap"         to "Daughter Swap",
+        "cumswappingsis.com"    to "Cum Swapping Sis",
+        "step-siblings"         to "Step Siblings",
+        "bad-milfs"             to "Bad Milfs",
+        "mommys-girl"           to "Mommy's Girl",
+        "momishorny"            to "Mom Is Horny",
+        "brattymilf"            to "Bratty MILF",
+        "momwantstobreed"       to "Mom Wants To Breed",
+        "momwantscreampie"      to "Mom Wants Creampie",
+        "momsfamilysecrets"     to "Moms Family Secrets",
+        "out-of-the-family"     to "Out Of The Family",
+        "family-hookups"        to "Family Hookups",
+        "freeusemilf"           to "FreeUse Milf",
+        "freeusefantasy"        to "FreeUse Fantasy",
+        "baddaddypov"           to "BadDaddyPOV",
+        "stepmom-lessons"       to "Stepmom Lessons",
+        "dating-my-stepson"     to "Dating My Stepson",
+        "open-family"           to "Open Family",
+        "family-sex-massage"    to "Family Sex Massage",
     )
-    private val estudiosPrincipais = listOf(
-        "networks/brazzers-com", "networks/mylf-com", "networks/blacked", "networks/teamskeet-com",
-        "networks/bangbros", "networks/nubiles-porn-com", "networks/adult-time", "networks/tushy-com",
-        "networks/private", "networks/woodman-casting", "networks/naughtyamerica-com",
-        "networks/mom-lover", "networks/rk-com", "networks/mofos-com"
+    private val qtdNaInicio = 8
+
+    // Quantos estúdios entram na seção "Família (novos)" (mais = mais variado, mas mais lento)
+    private val qtdNaMistura = 12
+
+    private val marcaFamilia = "#familia"
+
+    // ================================================================ PÁGINA INICIAL
+    // Cada linha vira uma seção (e um chip de filtro) no Kototoro. Sem chip escolhido o Kototoro
+    // carrega TODAS as seções, por isso a lista é curta. Formato do caminho:
+    //   sites/<slug>        vídeos de um estúdio      categories/<slug>   vídeos de uma categoria
+    //   networks/<slug>     vídeos de uma rede        latest-updates      site todo
+    // Depois de "|" vem a ordem: post_date (novos), video_viewed (vistos), rating (votados), duration (longos)
+    override val mainPage = mainPageOf(
+        *(listOf(marcaFamilia to "Família (novos)") +
+            estudiosFamilia.take(qtdNaInicio).map { (slug, nome) -> "sites/$slug|post_date" to nome } +
+            listOf(
+                "categories/taboo|post_date"         to "Taboo (todos os estúdios)",
+                "categories/stepfamily|video_viewed" to "Stepfamily (mais vistos)",
+                "latest-updates|post_date"           to "Novos (site todo)",
+                "most-popular/week|video_viewed"     to "Mais vistos da semana (site todo)",
+            )).toTypedArray()
     )
 
-    private fun entradasDaHome(): Array<Pair<String, String>> {
-        val fixas = listOf(
-            "$mainUrl/latest-updates" to "All Videos",
-            "$mainUrl/most-popular/week" to "Most Popular"
-        )
+    // ================================================================ rede
 
-        val nomesTags = Listas.tags.mapNotNull { par(it) }.toMap()
-        val nomesEstudios = Listas.estudios.mapNotNull { par(it) }.toMap()
+    private val mapper = ObjectMapper()
+    private val limiteRequisicoes = Semaphore(3)   // no máximo 3 pedidos ao mesmo tempo
+    private val blocoLista = "list_videos_common_videos_list"
+    private val blocoBusca = "custom_list_videos_videos_list_search_result"
+    private val porPagina = 24
 
-        val tags = tagsPopulares.map { slug ->
-            "$mainUrl/categories/$slug" to "Tag: ${nomesTags[slug] ?: slug.replace('-', ' ')}"
-        }
-        val estudios = estudiosPrincipais.map { caminho ->
-            "$mainUrl/$caminho" to "Studio: ${nomesEstudios[caminho] ?: caminho.substringAfter('/').replace('-', ' ')}"
-        }
+    private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8").replace("+", "%20")
 
-        return (fixas + tags + estudios)
-            .distinctBy { it.first }
-            .distinctBy { it.second }
-            .toTypedArray()
-    }
+    private suspend fun baixa(url: String): String =
+        limiteRequisicoes.withPermit { app.get(url, referer = "$mainUrl/", timeout = 20L).text }
 
-    override val mainPage = mainPageOf(*entradasDaHome())
-
-    // ---------------------------------------------------------------- constantes / helpers
-
-    // Qualquer página de listagem de vídeos (atriz, categoria, canal, rede) usa div.item.
-    // Nem todo div.item é vídeo (tem o cabeçalho da atriz e anúncios): toSearchResult() devolve null pra esses.
-    private val seletorListagem = "div.item"
-
-    // Páginas de listagem de entidades (atrizes, sites): /models/, /sites/ ...
-    private val raizesEntidades = setOf(
-        "models", "models/top-rated", "models/title",
-        "sites", "sites/top-rated", "sites/total-videos", "sites/title-az", "sites/title-za"
-    )
-    private val regexEntidade = Regex("""/(models|sites|networks)/[^/?]+/?$""")
-
-    // Quantas páginas de uma atriz/site/categoria viram "episódios" ao abrir o card
-    private val maxPaginasColecao = 5
+    // ================================================================ cards
 
     private class Pagina(val itens: List<SearchResponse>, val temProxima: Boolean)
-
-    // "slug|Nome" (formato do Listas.kt) -> Pair(slug, Nome)
-    private fun par(linha: String): Pair<String, String>? {
-        val p = linha.split("|", limit = 2)
-        return if (p.size == 2) p[0] to p[1] else null
-    }
-
-    // Se o app pedir várias seções ao mesmo tempo, só 3 requisições vão ao site por vez
-    // (evita "Software caused connection abort" por excesso de conexões simultâneas)
-    private val limiteRequisicoes = Semaphore(3)
-    private class FonteVideo(val url: String, val label: String)
-
-    // Fontes de vídeo já lidas no load(), pra loadLinks não baixar a página de novo (validade curta: os links expiram)
-    private val cacheFontes = ConcurrentHashMap<String, Pair<Long, List<FonteVideo>>>()
-    private val validadeCacheMs = 5 * 60 * 1000L
-
-    // Pra cada texto de busca, em quais tipos (models/categories/sites/networks) ele existe de verdade
-    private val cacheDireto = ConcurrentHashMap<String, List<String>>()
-
-    // Slugs conhecidos de cada tipo, montados 1 vez a partir do Listas.kt. Se o texto da busca bate
-    // exatamente com um deles, só esse tipo é consultado (em vez de testar os 4 no site).
-    private val slugsPorTipo: Map<String, Set<String>> by lazy {
-        val estudios = Listas.estudios.mapNotNull { par(it)?.first }
-        mapOf(
-            "models" to Listas.atrizes.mapNotNull { par(it)?.first }.toSet(),
-            "categories" to Listas.tags.mapNotNull { par(it)?.first }.toSet(),
-            "sites" to estudios.filter { it.startsWith("sites/") }.map { it.removePrefix("sites/") }.toSet(),
-            "networks" to estudios.filter { it.startsWith("networks/") }.map { it.removePrefix("networks/") }.toSet()
-        )
-    }
-
-    private fun tiposConhecidos(slug: String): List<String> =
-        slugsPorTipo.filterValues { slug in it }.keys.toList()
-
-    fun String?.createSlug(): String? {
-        return this?.let { Normalizer.normalize(it, Normalizer.Form.NFD).replace(Regex("\\p{M}+"), "") }
-            ?.filter { it.isWhitespace() || it.isLetterOrDigit() }
-            ?.trim()
-            ?.replace("\\s+".toRegex(), "-")
-            ?.lowercase()
-    }
-
-    private fun Document.temProxima(): Boolean =
-        selectFirst(".pagination li.next a[href]") != null
-
-    private fun posterDe(el: Element, seletor: String): String? {
-        for (img in el.select(seletor)) {
-            // O site usa lazy-load: no HTML cru o src é um gif base64 e a imagem real fica em data-original
-            val src = listOf("data-original", "data-src", "data-lazy-src", "src")
-                .map { img.attr(it) }
-                .firstOrNull { it.isNotBlank() && !it.startsWith("data:") }
-            if (src != null) return fixUrlNull(src)
-        }
-        return null
-    }
-
-    // ---------------------------------------------------------------- título: "Site - Atores - Título"
 
     private val regexDataNoTitulo = Regex("""\s*/\s*\d{1,2}\.\d{1,2}\.\d{4}\s*$""")
 
     /**
-     * Monta "Site - Ator1 - Ator2 - Título". Tira do título original a data no fim e os nomes do site e dos atores
-     * que já estão no começo, pra não repetir; depois põe o site e todos os atores na ordem em que o site lista.
+     * Monta "Estúdio - Atriz1 - Atriz2 - Título". Tira do título original a data do fim e os nomes
+     * do estúdio/atrizes que já estejam no começo, pra não repetir.
      */
     private fun montaTitulo(tituloOriginal: String, site: String?, atores: List<String>): String {
         val semData = tituloOriginal.replace(regexDataNoTitulo, "").trim()
@@ -150,256 +130,277 @@ class FreePornVideos : MainAPI() {
         val resto = semData.split(" - ").map { it.trim() }
             .dropWhile { it.lowercase() in nomes }
             .joinToString(" - ")
-        val partes = listOfNotNull(site?.trim()) + atores + listOf(resto)
-        return partes.filter { it.isNotBlank() }.joinToString(" - ").ifBlank { tituloOriginal }
+        return (listOfNotNull(site?.trim()) + atores + listOf(resto))
+            .filter { it.isNotBlank() }.joinToString(" - ").ifBlank { tituloOriginal }
     }
 
-    // ---------------------------------------------------------------- cards
+    private fun imagemDe(img: Element?): String? {
+        if (img == null) return null
+        // lazy-load: as primeiras vêm em src; as demais têm um gif vazio em src e a real em data-src
+        return listOf("data-src", "data-original", "src")
+            .map { img.attr(it) }
+            .firstOrNull { it.isNotBlank() && !it.startsWith("data:") }
+            ?.let { fixUrlNull(it) }
+    }
 
-    private fun Element.toSearchResult(): SearchResponse? {
+    // Monta a miniatura só com o ID (padrão do site) para quando o card não tiver imagem
+    private fun imagemPeloId(id: String?): String? {
+        val n = id?.toLongOrNull() ?: return null
+        return "https://img.freepornvideos.xxx/${n / 1000 * 1000}/$n/medium@2x/1.jpg"
+    }
+
+    private fun Element.paraCard(): SearchResponse? {
         try {
-            if (selectFirst("iframe") != null) return null // anúncio
+            if (hasClass("ourdreamai-native") || selectFirst("iframe") != null) return null   // anúncio
+            val link = selectFirst("a.thumb_img") ?: selectFirst("a[href*=/videos/]") ?: return null
+            val href = fixUrlNull(link.attr("href").takeIf { it.isNotBlank() }) ?: return null
+            val id = Regex("""/videos/(\d+)/""").find(href)?.groupValues?.get(1)
 
-            // Listagens normais: a.thumb_title. A página /sites/ (vídeos de amostra) não tem essa classe,
-            // então cai pro primeiro link que aponta pra /videos/.
-            val linkElement = selectFirst("a.thumb_title")
-                ?: select("a[href]").firstOrNull { it.attr("href").contains("/videos/") }
+            val tituloOriginal = selectFirst(".thumb_title .title")?.text()?.trim()?.takeIf { it.isNotBlank() }
+                ?: link.attr("title").trim().takeIf { it.isNotBlank() }
                 ?: return null
-            val href = fixUrlNull(linkElement.attr("href")?.takeIf { it.isNotBlank() }) ?: return null
-            val tituloOriginal = linkElement.selectFirst("strong.title")?.text()?.trim()?.takeIf { it.isNotBlank() }
-                ?: selectFirst("div.item-info strong.title")?.text()?.trim()?.takeIf { it.isNotBlank() }
-                ?: linkElement.attr("title").trim().takeIf { it.isNotBlank() }
-                ?: return null
+            val site = selectFirst("a.thumb_cs span, a.thumb_cs")?.text()?.trim()?.takeIf { it.isNotBlank() }
+            val atores = select("a.thumb_model").map { it.text().trim() }.filter { it.isNotBlank() }.distinct()
 
-            // Site e atores que o card mostra embaixo do título -> "Site - Ator1 - Ator2 - Título"
-            val siteCard = selectFirst("a.models__item.thumb_cs[href*=/sites/] span")?.text()?.trim()?.takeIf { it.isNotBlank() }
-            val atoresCard = select("a.models__item[href*=/models/]")
-                .map { it.text().trim() }.filter { it.isNotBlank() }.distinct()
-            val title = montaTitulo(tituloOriginal, siteCard, atoresCard)
-            val poster = posterDe(this, "img.thumb") ?: posterDe(this, "img") ?: return null
+            val poster = imagemDe(selectFirst("img.thumb")) ?: imagemPeloId(id)
+            val nota = selectFirst(".rating")?.text()?.filter { it.isDigit() }?.toIntOrNull()
 
-            // "100%" -> 0..10
-            val nota = selectFirst("div.rating")?.text()?.filter { it.isDigit() }?.toIntOrNull()
-
-            return newMovieSearchResponse(title, href, TvType.NSFW) {
+            return newMovieSearchResponse(montaTitulo(tituloOriginal, site, atores), href, TvType.NSFW) {
                 this.posterUrl = poster
                 if (nota != null) this.score = Score.from10((nota / 10f).toString())
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.d("FPV", "Error in toSearchResult: ${e.message}")
+            Log.d("FPV", "Card ignorado: ${e.message}")
             return null
         }
     }
 
-    // Cards de atrizes e sites: <a class="item" href=".../models/x/"> com foto, nome e nº de vídeos
-    private fun Document.toEntidades(): List<SearchResponse> {
-        return select("a.item:has(img)").mapNotNull { a ->
-            try {
-                val href = fixUrlNull(a.attr("href")) ?: return@mapNotNull null
-                if (!regexEntidade.containsMatchIn(href)) return@mapNotNull null
+    private fun Document.cards(): List<SearchResponse> =
+        select("div.item").mapNotNull { it.paraCard() }.distinctBy { it.url }
 
-                val nome = a.selectFirst("strong.title")?.text()?.trim()?.takeIf { it.isNotBlank() }
-                    ?: a.attr("title").trim().takeIf { it.isNotBlank() }
-                    ?: a.selectFirst("img")?.attr("alt")?.trim()?.takeIf { it.isNotBlank() }
-                    ?: return@mapNotNull null
-                val total = a.selectFirst("div.videos")?.text()?.filter { it.isDigit() }?.takeIf { it.isNotBlank() }
-                val poster = posterDe(a, "img.thumb") ?: posterDe(a, "img")
-
-                newMovieSearchResponse(if (total != null) "$nome ($total)" else nome, href, TvType.NSFW) {
-                    this.posterUrl = poster
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.d("FPV", "Error in toEntidades: ${e.message}")
-                null
-            }
-        }.distinctBy { it.url }
+    private fun Document.temProxima(qtd: Int): Boolean {
+        val paginacao = selectFirst(".pagination")
+        return if (paginacao != null) paginacao.selectFirst("li.next a[href]") != null
+        else qtd >= porPagina    // o bloco async às vezes vem sem a paginação
     }
 
-    // A página /sites/ NÃO é uma grade de cards: cada site é uma seção
-    //   <div class="headline"><h2>Nome</h2><a class="more" href=".../sites/slug/"><span>See All 60 Videos</span></a></div>
-    //   <div class="box"> ...4 vídeos de amostra... </div>
-    // O nome vem do h2, o total do "See All N Videos" e a foto é a capa do primeiro vídeo de amostra.
-    private fun Document.toSitesAgrupados(): List<SearchResponse> {
-        return select("a.more[href]").mapNotNull { mais ->
-            try {
-                val href = fixUrlNull(mais.attr("href")) ?: return@mapNotNull null
-                if (!regexEntidade.containsMatchIn(href)) return@mapNotNull null
+    // ================================================================ listas (com cache de 5 min)
 
-                val cabecalho = mais.parent() ?: return@mapNotNull null
-                val nome = cabecalho.selectFirst("h2, h3")?.text()?.trim()?.takeIf { it.isNotBlank() }
-                    ?: return@mapNotNull null
-                val total = mais.text().filter { it.isDigit() }.takeIf { it.isNotBlank() }
-                val poster = cabecalho.nextElementSibling()
-                    ?.let { posterDe(it, "img.thumb") ?: posterDe(it, "img") }
+    // Guarda por 5 minutos as listas já baixadas: a seção "Família (novos)" e as seções de cada
+    // estúdio usam o mesmo download em vez de baixar duas vezes.
+    private class Entrada(val hora: Long, val resultado: CompletableDeferred<Pagina>, val dono: AtomicBoolean)
+    private val guardadas = ConcurrentHashMap<String, Entrada>()
+    private val validade = 5 * 60 * 1000L
 
-                newMovieSearchResponse(if (total != null) "$nome ($total)" else nome, href, TvType.NSFW) {
-                    this.posterUrl = poster
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.d("FPV", "Error in toSitesAgrupados: ${e.message}")
-                null
-            }
-        }.distinctBy { it.url }
-    }
-
-    // Lista de atrizes (cards a.item) ou de sites (seções); tenta uma e cai pra outra
-    private fun Document.toListaEntidades(): List<SearchResponse> =
-        toEntidades().ifEmpty { toSitesAgrupados() }
-
-    private suspend fun buscaLista(url: String, seletor: String): Pagina {
-        return try {
-            val doc = limiteRequisicoes.withPermit { app.get(url).document }
-            Pagina(doc.select(seletor).mapNotNull { it.toSearchResult() }, doc.temProxima())
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.d("FPV", "Erro ao abrir $url: ${e.message}")
-            Pagina(emptyList(), false)
+    /** caminho = "sites/x", "categories/y", "latest-updates"...; ordem = post_date / video_viewed / rating / duration */
+    private suspend fun lista(caminho: String, ordem: String, page: Int): Pagina {
+        val pagina = page.coerceAtLeast(1)
+        val chave = "$caminho|$ordem|$pagina"
+        val agora = System.currentTimeMillis()
+        if (guardadas.size > 200) guardadas.entries.removeIf { agora - it.value.hora > validade }
+        val e = guardadas.compute(chave) { _, v ->
+            if (v != null && agora - v.hora < validade) v
+            else Entrada(agora, CompletableDeferred(), AtomicBoolean(false))
+        }!!
+        if (!e.dono.compareAndSet(false, true)) return e.resultado.await()   // outro já está baixando
+        try {
+            val r = baixaLista(caminho, ordem, pagina)
+            e.resultado.complete(r)
+            return r
+        } catch (ex: Throwable) {
+            guardadas.remove(chave, e)
+            e.resultado.completeExceptionally(if (ex is CancellationException) Exception("pedido interrompido") else ex)
+            throw ex
         }
     }
 
-    // ---------------------------------------------------------------- home
+    private suspend fun baixaLista(caminho: String, ordem: String, pagina: Int): Pagina {
+        val base = "$mainUrl/${caminho.trim('/')}/"
+        // 1) Só o bloco de vídeos (bem mais leve e sem anúncio)
+        try {
+            val doc = Jsoup.parse(
+                baixa("$base?mode=async&function=get_block&block_id=$blocoLista&sort_by=$ordem&from=$pagina"),
+                base
+            )
+            val itens = doc.cards()
+            if (itens.isNotEmpty() || pagina > 1) return Pagina(itens, itens.isNotEmpty() && doc.temProxima(itens.size))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.d("FPV", "async falhou em $caminho: ${e.message}")
+        }
+        // 2) Plano B: a página normal (ordem padrão do site)
+        val resp = limiteRequisicoes.withPermit {
+            app.get(if (pagina <= 1) base else "$base$pagina/", referer = "$mainUrl/", timeout = 20L)
+        }
+        if (resp.url.contains("/404")) return Pagina(emptyList(), false)   // o 404 do site também mostra cards
+        val doc = resp.document
+        val itens = doc.cards()
+        return Pagina(itens, itens.isNotEmpty() && doc.temProxima(itens.size))
+    }
+
+    /** Junta a página [page] de vários estúdios numa lista só, alternando um vídeo de cada. */
+    private suspend fun misturaEstudios(slugs: List<String>, page: Int): Pagina = coroutineScope {
+        val paginas = slugs.map { slug ->
+            async {
+                try {
+                    lista("sites/$slug", "post_date", page)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.d("FPV", "Estúdio $slug falhou: ${e.message}")
+                    null      // um estúdio com erro não derruba os outros
+                }
+            }
+        }.awaitAll().filterNotNull()
+        if (paginas.isEmpty()) throw ErrorLoadingException("O site não respondeu. Tente de novo.")
+        // O card não traz a data, então intercala: 1º de cada estúdio, depois o 2º de cada...
+        val maior = paginas.maxOf { it.itens.size }
+        val itens = (0 until maior).flatMap { i -> paginas.mapNotNull { it.itens.getOrNull(i) } }.distinctBy { it.url }
+        Pagina(itens, paginas.any { it.temProxima })
+    }
+
+    // ================================================================ home
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val caminho = request.data.removePrefix(mainUrl).trim('/')
-        val ehEntidade = caminho in raizesEntidades
-        // Diagnóstico: no logcat dá pra ver se o Kototoro pede todas as seções de uma vez ou só a do chip
-        Log.d("FPV", "getMainPage '${request.name}' página $page")
-
-        val document = try {
-            limiteRequisicoes.withPermit { app.get("${request.data}/$page/").document }
+        val r = try {
+            if (request.data == marcaFamilia) {
+                misturaEstudios(estudiosFamilia.take(qtdNaMistura).map { it.first }, page)
+            } else {
+                val (caminho, ordem) = request.data.split("|", limit = 2).let { it[0] to (it.getOrNull(1) ?: "post_date") }
+                lista(caminho, ordem, page)
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            // Na primeira página o erro aparece pro usuário; depois dela é só "acabou a lista"
-            if (page == 1) throw e
-            Log.d("FPV", "Fim da lista em ${request.data} (página $page): ${e.message}")
-            return newHomePageResponse(
-                list = HomePageList(name = request.name, list = emptyList(), isHorizontalImages = !ehEntidade),
-                hasNext = false
-            )
+            if (page <= 1) throw e         // na 1ª página o erro aparece pro usuário
+            Pagina(emptyList(), false)     // depois dela é só "acabou a lista"
         }
-
-        val home = if (ehEntidade) document.toListaEntidades()
-        else document.select(seletorListagem).mapNotNull { it.toSearchResult() }.distinctBy { it.url }
-
         return newHomePageResponse(
-            list = HomePageList(
-                name = request.name,
-                list = home,
-                isHorizontalImages = !ehEntidade || caminho.startsWith("sites") // fotos de atrizes ficam melhores na vertical; capas de sites são vídeos (horizontais)
-            ),
-            hasNext = home.isNotEmpty() && document.temProxima()
+            list = HomePageList(name = request.name, list = r.itens, isHorizontalImages = true),
+            hasNext = r.temProxima
         )
     }
 
-    // ---------------------------------------------------------------- busca
+    // ================================================================ busca
+    //
+    //  texto livre ....... se o site reconhecer o texto como atriz/estúdio/categoria, mostra os vídeos
+    //                      dela(e) primeiro; depois vem a busca normal do site (título, código etc.)
+    //  atriz: nome ....... só vídeos da atriz          estudio: nome .... só vídeos do estúdio
+    //  tag: nome ......... só vídeos da categoria      familia .......... todos os estúdios de família
+    //  No fim dá para pôr a ordem:  #novos  #vistos  #votados  #longos     (ex.: "atriz: cory chase #longos")
 
-    // ---- Busca com filtros: "tag: milf", "studio: brazzers", "atriz: abella danger"
-    private enum class TipoFiltro { TAG, ESTUDIO, ATRIZ }
+    private enum class Tipo(val conteudo: String, val raiz: String) {
+        ATRIZ("pornstars", "models"), ESTUDIO("channels", "sites"), TAG("categories", "categories")
+    }
 
     private val regexFiltro = Regex(
-        """^\s*(tags?|categoria|categorias|studio|estudio|estúdio|site|rede|network|atriz|pornstar|model)\s*:\s*(.+)$""",
+        """^\s*(atriz|atrizes|ator|actress|pornstar|model|estudio|estúdio|studio|site|canal|tag|tags|categoria|category)\s*:\s*(.+)$""",
         RegexOption.IGNORE_CASE
     )
+    private val regexOrdem = Regex("""\s#(novos|vistos|votados|curtidos|longos)\s*$""", RegexOption.IGNORE_CASE)
+    private val palavrasFamilia = setOf("familia", "família", "#familia", "meus", "meus estudios", "meus estúdios")
 
-    private fun String.normalizado(): String =
-        Normalizer.normalize(this, Normalizer.Form.NFD).replace(Regex("\\p{M}+"), "")
-            .lowercase().filter { it.isLetterOrDigit() || it.isWhitespace() }.trim()
+    private fun tipoDe(palavra: String): Tipo = when (palavra.lowercase()) {
+        "estudio", "estúdio", "studio", "site", "canal" -> Tipo.ESTUDIO
+        "tag", "tags", "categoria", "category" -> Tipo.TAG
+        else -> Tipo.ATRIZ
+    }
 
-    private fun parseFiltro(query: String): Pair<TipoFiltro, String>? {
-        val m = regexFiltro.find(query) ?: return null
-        val tipo = when (m.groupValues[1].lowercase()) {
-            "tag", "tags", "categoria", "categorias" -> TipoFiltro.TAG
-            "atriz", "pornstar", "model" -> TipoFiltro.ATRIZ
-            else -> TipoFiltro.ESTUDIO
+    private fun slugDe(s: String): String =
+        Normalizer.normalize(s, Normalizer.Form.NFD).replace(Regex("\\p{M}+"), "")
+            .lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-')
+
+    private class Sugestao(val tipo: Tipo, val slug: String, val nome: String)
+
+    /** Pergunta ao site (JSON pequeno) quais atrizes/estúdios/categorias batem com o texto. */
+    private suspend fun sugestoes(termo: String): List<Sugestao> {
+        val json = try {
+            baixa("$mainUrl/search_suggestion.php?query=${enc(termo)}")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.d("FPV", "Sugestões falharam: ${e.message}")
+            return emptyList()
         }
-        return tipo to m.groupValues[2].trim()
-    }
-
-    // Listas já com o nome normalizado (caminho -> nome sem acento/minúsculo), montadas 1 vez
-    private val baseFiltros: Map<TipoFiltro, List<Pair<String, String>>> by lazy {
-        mapOf(
-            TipoFiltro.TAG to Listas.tags.mapNotNull { par(it) }.map { "categories/${it.first}" to it.second.normalizado() },
-            TipoFiltro.ESTUDIO to Listas.estudios.mapNotNull { par(it) }.map { it.first to it.second.normalizado() },
-            TipoFiltro.ATRIZ to Listas.atrizes.mapNotNull { par(it) }.map { "models/${it.first}" to it.second.normalizado() }
-        )
-    }
-
-    // Procura o termo nas listas completas (Listas.kt) e devolve até 3 caminhos ("models/x", "networks/y"...)
-    private fun candidatos(tipo: TipoFiltro, termo: String): List<String> {
-        val alvo = termo.normalizado()
-        val base = baseFiltros.getValue(tipo)
-        val achados = base
-            .filter { it.second.contains(alvo) }
-            .sortedBy {
-                val n = it.second
-                when { n == alvo -> 0; n.startsWith(alvo) -> 1; else -> 2 }
-            }
-            .take(3)
-            .map { it.first }
-        if (achados.isNotEmpty()) return achados
-
-        // Não está nas listas: tenta o texto como slug direto no site
-        val slug = termo.createSlug() ?: return emptyList()
-        return when (tipo) {
-            TipoFiltro.TAG -> listOf("categories/$slug")
-            TipoFiltro.ESTUDIO -> listOf("networks/$slug", "sites/$slug")
-            TipoFiltro.ATRIZ -> listOf("models/$slug")
+        val raiz = try { mapper.readTree(json) } catch (e: Exception) { return emptyList() }
+        return raiz.path("suggestions").mapNotNull { s ->
+            val conteudo = s.path("data").path("content").asText()
+            val dir = s.path("data").path("dir").asText().takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val tipo = Tipo.values().firstOrNull { it.conteudo == conteudo } ?: return@mapNotNull null
+            Sugestao(tipo, dir, s.path("value").asText())
         }
     }
+
+    private fun normaliza(s: String) = slugDe(s).replace("-", "")
 
     override suspend fun search(query: String, page: Int): SearchResponseList {
-        val pagina = if (page < 1) 1 else page
-
-        parseFiltro(query)?.let { (tipo, termo) ->
-            val paginas = candidatos(tipo, termo).amap { caminho ->
-                buscaLista("$mainUrl/$caminho/$pagina/", seletorListagem)
-            }
-            return newSearchResponseList(
-                paginas.flatMap { it.itens }.distinctBy { it.url },
-                hasNext = paginas.any { it.temProxima }
-            )
+        val pagina = page.coerceAtLeast(1)
+        if (query.trim().lowercase() in palavrasFamilia) {
+            val r = misturaEstudios(estudiosFamilia.map { it.first }, pagina)
+            return newSearchResponseList(r.itens, hasNext = r.temProxima)
         }
 
-        val searchquery = query.createSlug() ?: ""
+        var q = query.trim()
+        val ordemTexto = regexOrdem.find(" $q")?.groupValues?.get(1)?.lowercase()
+        if (ordemTexto != null) q = q.replace(regexOrdem, "").trim().ifBlank { q }
+        val ordem = when (ordemTexto) {
+            "vistos" -> "video_viewed"
+            "votados", "curtidos" -> "rating"
+            "longos" -> "duration"
+            else -> "post_date"
+        }
 
-        // 1) Texto igual ao nome de atriz/categoria/canal/rede -> vídeos dela(e).
-        //    Na 1ª página testa os 4 tipos; nas seguintes só os que existiam de verdade.
-        val diretas = if (searchquery.isNotBlank()) {
-            val tipos = cacheDireto[searchquery]
-                ?: tiposConhecidos(searchquery).ifEmpty { listOf("models", "categories", "sites", "networks") }
-            val resultados = tipos.amap { tipo ->
-                tipo to buscaLista("$mainUrl/$tipo/$searchquery/$pagina/", seletorListagem)
-            }
-            if (pagina == 1) {
-                cacheDireto[searchquery] = resultados.filter { it.second.itens.isNotEmpty() }.map { it.first }
-            }
-            resultados.map { it.second }
+        // ---- "atriz: nome", "estudio: nome", "tag: nome"
+        regexFiltro.find(q)?.let { m ->
+            val tipo = tipoDe(m.groupValues[1])
+            val termo = m.groupValues[2].trim()
+            val sug = sugestoes(termo).filter { it.tipo == tipo }
+            val escolhido = sug.firstOrNull { normaliza(it.nome) == normaliza(termo) } ?: sug.firstOrNull()
+            val slug = escolhido?.slug ?: slugDe(termo)
+            val r = lista("${tipo.raiz}/$slug", ordem, pagina)
+            return newSearchResponseList(r.itens, hasNext = r.temProxima)
+        }
+
+        // ---- texto livre: atriz/estúdio reconhecido exatamente + busca normal do site
+        val alvo = normaliza(q)
+        val exatos = if (pagina == 1 || ordemTexto != null) {
+            sugestoes(q).filter { normaliza(it.nome) == alvo }.take(2)
         } else emptyList()
+        val diretas = exatos.amap { s ->
+            try { lista("${s.tipo.raiz}/${s.slug}", ordem, pagina) } catch (e: CancellationException) { throw e } catch (e: Exception) { null }
+        }.filterNotNull()
 
-        // 2) Busca normal do site (título, código numérico etc.)
-        val daBusca = buscaLista(
-            "$mainUrl/search/$searchquery/$pagina/",
-            "#custom_list_videos_videos_list_search_result_items > div.item"
-        )
+        val termoBusca = q.replace(Regex("\\s+"), "-")
+        val urlBusca = "$mainUrl/search/${enc(termoBusca)}/"
+        val daBusca = try {
+            val ordemBusca = if (ordemTexto == null) "" else "&sort_by=$ordem"
+            val doc = Jsoup.parse(
+                baixa("$urlBusca?mode=async&function=get_block&block_id=$blocoBusca&from=$pagina$ordemBusca"),
+                urlBusca
+            )
+            val itens = doc.cards()
+            Pagina(itens, itens.isNotEmpty() && doc.temProxima(itens.size))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.d("FPV", "Busca falhou: ${e.message}")
+            Pagina(emptyList(), false)
+        }
 
         val todos = (diretas.flatMap { it.itens } + daBusca.itens).distinctBy { it.url }
-        val hasNext = daBusca.temProxima || diretas.any { it.temProxima }
-        return newSearchResponseList(todos, hasNext = hasNext)
+        return newSearchResponseList(todos, hasNext = daBusca.temProxima || diretas.any { it.temProxima })
     }
 
-    // ---------------------------------------------------------------- load
+    // ================================================================ load (vídeo)
 
-    override suspend fun load(url: String): LoadResponse {
-        return if (url.contains("/videos/")) loadVideo(url) else loadColecao(url)
-    }
+    private class FonteVideo(val url: String, val label: String)
+
+    // Fontes já lidas no load(), pra loadLinks não baixar a página de novo (os links expiram: 5 min)
+    private val cacheFontes = ConcurrentHashMap<String, Pair<Long, List<FonteVideo>>>()
+    private val validadeFontes = 5 * 60 * 1000L
 
     private fun Document.fontesDeVideo(): List<FonteVideo> =
         select("video source[src]").mapNotNull {
@@ -407,102 +408,67 @@ class FreePornVideos : MainAPI() {
             FonteVideo(fixUrl(src), it.attr("label"))
         }
 
-    private suspend fun loadVideo(url: String): LoadResponse {
-        val response = app.get(url)
-        val document = response.document
+    override suspend fun load(url: String): LoadResponse {
+        if (!url.contains("/videos/")) return loadColecao(url)
 
+        val doc = app.get(url, referer = "$mainUrl/").document
         if (cacheFontes.size > 30) cacheFontes.clear()
-        cacheFontes[url] = System.currentTimeMillis() to document.fontesDeVideo()
+        cacheFontes[url] = System.currentTimeMillis() to doc.fontesDeVideo()
 
-        val tituloOriginal = document.selectFirst("div.headline > h1")?.text()?.trim()
-            ?: document.selectFirst("meta[property=og:title]")?.attr("content")?.trim()
-            ?: "Sem título"
+        fun meta(p: String) = doc.selectFirst("meta[property='$p']")?.attr("content")?.trim()?.takeIf { it.isNotBlank() }
+        fun textos(sel: String) = doc.select(sel).map { it.text().trim() }.filter { it.isNotBlank() }.distinct()
 
-        val poster = fixUrlNull(
-            document.selectFirst("[property='og:image']")?.attr("content")
-                ?: document.selectFirst("video[poster]")?.attr("poster")
-                ?: document.selectFirst("div[poster]")?.attr("poster")
-        )
+        val canal = doc.selectFirst(".block-details a.btn_sponsor")?.text()?.trim()?.takeIf { it.isNotBlank() }
+        val rede = doc.selectFirst(".block-details a.btn_sponsor_group")?.text()?.trim()?.takeIf { it.isNotBlank() }
+        val atores = textos(".block-details a.btn_model")
+        val categorias = textos(".block-details a.btn_tag")   // inclui as escondidas (classe "hidden")
 
-        // Tags (categorias) - inclui as escondidas atrás do botão "+"
-        val tags = document.select("div.block-details a.btn_tag").map { it.text().trim() }
-            .filter { it.isNotBlank() }.distinct()
-            .ifEmpty { document.select("a.btn_tag").map { it.text().trim() }.filter { it.isNotBlank() }.distinct() }
+        val tituloOriginal = meta("og:title") ?: doc.selectFirst("h1")?.text()?.trim() ?: "Sem título"
+        val titulo = montaTitulo(tituloOriginal, canal, atores)
 
-        val actors = document.select("div.block-details a.btn_model").map { it.text().trim() }
-            .filter { it.isNotBlank() }.distinct()
-            .ifEmpty { document.select("a.btn_model").map { it.text().trim() }.filter { it.isNotBlank() }.distinct() }
+        // O Kototoro só mostra "tags" como chips: atrizes, depois estúdio/rede, depois categorias
+        val chips = (atores + listOfNotNull(canal, rede) + categorias).distinct()
 
-        val canal = document.selectFirst("a.btn_sponsor")?.text()?.trim()
-        val rede  = document.selectFirst("a.btn_sponsor_group")?.text()?.trim()
+        val ano = meta("video:release_date")?.take(4)?.toIntOrNull()
+        val minutos = meta("video:duration")?.toIntOrNull()?.let { (it + 30) / 60 }
 
-        // O Kototoro só exibe "tags" como chips (os atores ficam escondidos), então vão nas tags:
-        // atrizes, depois canal/rede, depois as categorias
-        val tagsComAtrizes = (actors + listOfNotNull(canal, rede) + tags).filter { it.isNotBlank() }.distinct()
-
-        // "Site - Ator1 - Ator2 - Título" (sem a data); o ano vem do título original
-        val title = montaTitulo(tituloOriginal, canal, actors)
-
-        // Só usa a descrição real do site; canal, rede e tags já aparecem como chips
-        val description = document.selectXpath("//div[contains(text(), 'Description:')]/em").text().trim()
-            .ifBlank { null }
-
-        val recommendations = document.select("div#list_videos_related_videos_items div.item").mapNotNull { it.toSearchResult() }
-
-        val year = Regex("""\b((?:19|20)\d{2})\s*$""").find(tituloOriginal)?.groupValues?.get(1)?.toIntOrNull()
-
-        // Nota = likes / (likes + dislikes) numa escala de 0 a 10
-        val likes    = document.selectFirst("a.rate-like + span.count")?.text()?.filter { it.isDigit() }?.toIntOrNull()
-        val dislikes = document.selectFirst("a.rate-dislike + span.count")?.text()?.filter { it.isDigit() }?.toIntOrNull()
-        val rating = if (likes != null && dislikes != null && likes + dislikes > 0)
+        val likes = doc.selectFirst(".rate-like + .count")?.text()?.filter { it.isDigit() }?.toIntOrNull()
+        val dislikes = doc.selectFirst(".rate-dislike + .count")?.text()?.filter { it.isDigit() }?.toIntOrNull()
+        val nota = if (likes != null && dislikes != null && likes + dislikes > 0)
             (likes * 10f / (likes + dislikes)).toString() else null
 
-        // Duração está num script: $('.vjs-duration-display').html('46:30')
-        val rawDuration = Regex("""vjs-duration-display'\)\.html\('([\d:]+)'""").find(response.text)?.groupValues?.get(1)
-            ?: document.selectXpath("//span[contains(text(), 'Duration')]/em").text().trim()
-        val partes = rawDuration.split(":").mapNotNull { it.trim().toIntOrNull() }
-        val duration = when (partes.size) {
-            3 -> partes[0] * 60 + partes[1]
-            2 -> partes[0] + if (partes[1] >= 30) 1 else 0
-            1 -> partes[0]
-            else -> 0
-        }
+        val plot = listOfNotNull(
+            canal?.let { "Estúdio: $it" + (rede?.let { r -> " ($r)" } ?: "") },
+            atores.takeIf { it.isNotEmpty() }?.let { "Elenco: ${it.joinToString(", ")}" },
+        ).joinToString("\n").ifBlank { null }
 
-        return newMovieLoadResponse(title, url, TvType.NSFW, url) {
-            this.posterUrl       = poster
-            this.year            = year
-            this.plot            = description
-            this.tags            = tagsComAtrizes
-            this.recommendations = recommendations
-            this.score           = Score.from10(rating)
-            this.duration        = duration
-            addActors(actors)
+        val relacionados = doc.select("#list_videos_related_videos_items div.item").mapNotNull { it.paraCard() }
+
+        return newMovieLoadResponse(titulo, url, TvType.NSFW, url) {
+            this.posterUrl       = meta("og:image") ?: doc.selectFirst("video[poster]")?.attr("poster")
+            this.year            = ano
+            this.plot            = plot
+            this.tags            = chips
+            this.recommendations = relacionados
+            this.score           = Score.from10(nota)
+            if (minutos != null) this.duration = minutos
+            addActors(atores)
         }
     }
 
-    // Atriz / site / rede / categoria (card da home ou do "Pornstars"): vira uma "série" onde cada vídeo é um episódio
+    // Atriz / estúdio / rede / categoria aberto como "série": cada vídeo vira um episódio
+    private val maxPaginasColecao = 5
+
     private suspend fun loadColecao(url: String): LoadResponse {
-        val base = url.substringBefore("?").trimEnd('/')
-        val primeira = app.get("$base/").document
-
-        val titulo = primeira.selectFirst("div.headline h1")?.text()?.trim()
-            ?.replace(Regex("""'s Videos$"""), "")?.trim()
-            ?.takeIf { it.isNotBlank() }
-            ?: primeira.selectFirst("meta[property=og:title]")?.attr("content")?.trim()
-            ?: base.substringAfterLast('/').replace('-', ' ')
-
-        // Maior número de página que aparece na paginação (o botão "Last" já aponta pra ela)
-        val totalPaginas = primeira.select(".pagination a[href]")
-            .mapNotNull { Regex("""/(\d+)/?$""").find(it.attr("href"))?.groupValues?.get(1)?.toIntOrNull() }
-            .maxOrNull() ?: 1
-        val paginasLidas = minOf(totalPaginas, maxPaginasColecao)
-
-        val primeiros = primeira.select(seletorListagem).mapNotNull { it.toSearchResult() }
-        val demais = if (paginasLidas > 1) {
-            (2..paginasLidas).toList().amap { p -> buscaLista("$base/$p/", seletorListagem).itens }.flatten()
+        val caminho = url.substringBefore("?").removePrefix(mainUrl).trim('/')
+            .replace(Regex("""^[a-z]{2}/"""), "")      // tira o /pt/, /fr/... se tiver
+        val primeira = lista(caminho, "post_date", 1)
+        val demais = if (primeira.temProxima) {
+            (2..maxPaginasColecao).toList().amap { p ->
+                try { lista(caminho, "post_date", p).itens } catch (e: CancellationException) { throw e } catch (e: Exception) { emptyList() }
+            }.flatten()
         } else emptyList()
-
-        val videos = (primeiros + demais).distinctBy { it.url }
+        val videos = (primeira.itens + demais).distinctBy { it.url }
 
         val episodios = videos.mapIndexed { i, v ->
             newEpisode(v.url) {
@@ -511,24 +477,16 @@ class FreePornVideos : MainAPI() {
                 this.episode = i + 1
             }
         }
+        val nome = caminho.substringAfterLast('/').replace('-', ' ')
+            .split(' ').joinToString(" ") { it.replaceFirstChar { c -> c.uppercase() } }
 
-        val poster = fixUrlNull(primeira.selectFirst("meta[property=og:image]")?.attr("content"))
-            ?: videos.firstOrNull()?.posterUrl
-
-        val plot = buildString {
-            append("${videos.size} vídeos carregados")
-            if (totalPaginas > paginasLidas) {
-                append(" (primeiras $paginasLidas de $totalPaginas páginas — use a busca pra ver o resto)")
-            }
-        }
-
-        return newTvSeriesLoadResponse(titulo, url, TvType.NSFW, episodios) {
-            this.posterUrl = poster
-            this.plot = plot
+        return newTvSeriesLoadResponse(nome, url, TvType.NSFW, episodios) {
+            this.posterUrl = videos.firstOrNull()?.posterUrl
+            this.plot = "${videos.size} vídeos mais recentes"
         }
     }
 
-    // ---------------------------------------------------------------- links
+    // ================================================================ links
 
     override suspend fun loadLinks(
         data: String,
@@ -537,11 +495,13 @@ class FreePornVideos : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         val agora = System.currentTimeMillis()
-        val doCache = cacheFontes[data]?.takeIf { agora - it.first < validadeCacheMs }?.second
-        val fontes = doCache ?: app.get(data).document.fontesDeVideo()
+        val doCache = cacheFontes[data]?.takeIf { agora - it.first < validadeFontes }?.second
+        val fontes = doCache?.takeIf { it.isNotEmpty() }
+            ?: app.get(data, referer = "$mainUrl/").document.fontesDeVideo()
         if (fontes.isEmpty()) return false
 
-        // Resolve os redirects de todas as qualidades ao mesmo tempo, só com HEAD (sem baixar o vídeo)
+        // O link get_file é preso ao IP de quem abriu a página (o próprio celular) e redireciona para o
+        // servidor de vídeo com um link que vale 1 hora. Resolve o redirecionamento só com HEAD.
         fontes.amap { fonte ->
             val finalUrl = try {
                 app.head(fonte.url, referer = data, allowRedirects = true).url
@@ -551,7 +511,6 @@ class FreePornVideos : MainAPI() {
                 Log.d("FPV", "HEAD falhou pra ${fonte.label}, usando a URL original: ${e.message}")
                 fonte.url
             }
-
             val ehM3u8 = finalUrl.substringBefore("?").trimEnd('/').endsWith(".m3u8")
             callback.invoke(
                 newExtractorLink(
@@ -565,7 +524,6 @@ class FreePornVideos : MainAPI() {
                 }
             )
         }
-
         return true
     }
 }
