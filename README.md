@@ -12,7 +12,8 @@ Adicione este repositório no app:
 
 ## Recursos
 
-- Chips de filtro: tags populares (`Tag: ...`) e principais redes (`Studio: ...`)
+- Página inicial só com estúdios de família: a cada página que você rola ela mostra os vídeos mais novos de um grupo de estúdios de família, até passar por todos (os maiores primeiro)
+- Chips de filtro: todos os estúdios da lista `estudios.md`, organizados por grupo (`Família · ...`, `Lésbico · ...`, `Outros · ...`), mais alguns do site todo (`Site · ...`)
 - Busca com filtros (digite na busca):
   - `tag: milf`
   - `studio: brazzers`
@@ -26,13 +27,25 @@ Baseado na extensão FreePornVideos de @kerimmkirac.
 
 ## All Porn Stream+ (allpornstream.com)
 
-- Página inicial: Novos, Mais vistos hoje / da semana, Mais curtidos do mês, Cenas longas (+45 min) e algumas categorias. Para mudar, edite a lista `mainPage` no começo do `AllPornStream.kt`.
+- Página inicial só com estúdios de família (igual ao FPV+), e os mesmos chips por grupo (`Família · ...`, `Lésbico · ...`, `Outros · ...`, `Site · ...`).
 - Títulos no formato `Site - Atrizes - Título`.
 - Busca:
   - texto livre (se for o nome exato de uma atriz, estúdio ou categoria, abre os vídeos dela)
   - `atriz: cory chase`, `estudio: evil angel`, `tag: big tits`
   - ordem no fim: `#vistos`, `#curtidos`, `#novos`, `#longos` (ex.: `milf #longos`)
 - Mais rápido: baixa a versão compacta das páginas (RSC do Next.js) e, no vídeo, só o começo da página. Os players são testados todos ao mesmo tempo.
+
+## Mudar os estúdios (chips e página inicial)
+
+A lista fica em `estudios.md`, na raiz do repositório: uma seção por grupo (`## Família`, `## Lésbico`, `## Outros bons`) e uma tabela com o slug de cada estúdio em cada site. Depois de editar, na raiz do repositório:
+
+```
+python tools/gerar_estudios.py
+```
+
+Isso reescreve os dois `Estudios.kt`. Depois é só subir a versão no `build.gradle.kts` de cada extensão, commit + push.
+
+Por que só a seção Família carrega ao abrir: sem chip escolhido, o Kototoro pede todas as seções ao mesmo tempo. A extensão percebe isso e faz os chips responderem vazio nesse momento; quando você escolhe um chip, só aquele estúdio carrega.
 
 ## Atualizar as listas usadas na busca com filtros (tags, estúdios, atrizes)
 
