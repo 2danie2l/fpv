@@ -18,8 +18,10 @@ import kotlinx.coroutines.withContext
 import java.net.URLEncoder
 import java.text.Normalizer
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.cancellation.CancellationException
+import kotlin.math.abs
 
 /*
  * All Porn Stream+  (allpornstream.com) — v2
@@ -43,52 +45,50 @@ class AllPornStream : MainAPI() {
     override val hasQuickSearch = false
     override val supportedTypes = setOf(TvType.NSFW)
 
-    // ================================================================ MEUS ESTÚDIOS (edite aqui)
-    // Endereço do estúdio no site (allpornstream.com/producers/<endereço>) e o nome que aparece.
-    // Os primeiros [qtdNaInicio] da lista ganham uma seção própria na página inicial.
-    // A seção "Meus estúdios" junta os vídeos mais novos desses mesmos estúdios.
-    // Na busca, digite "meus" para ver todos os estúdios da lista juntos (mais devagar: um pedido por estúdio).
-    private val meusEstudios = listOf(
-        "perv-mom"                  to "PervMom",
-        "family-therapy-xxx"        to "FamilyTherapyXXX",
-        "dad-crush"                 to "Dad Crush",
-        "sis-loves-me"              to "Sis Loves Me",
-        "moms-teach-sex"            to "MomsTeachSex",
-        "step-siblings-caught"      to "StepSiblingsCaught",
-        "my-pervy-family"           to "MyPervyFamily",
-        "bratty-sis"                to "BrattySis",
-        "mom-comes-first"           to "MomComesFirst",
-        "bratty-milf"               to "BrattyMILF",
-        "mom-wants-creampie"        to "MomWantsCreampie",
-        "mom-wants-to-breed"        to "MomWantsToBreed",
-        "family-strokes"            to "FamilyStrokes",
-        "my-family-pies"            to "MyFamilyPies",
-        "family-xxx"                to "FamilyXXX",
-        "my-friends-hot-mom"        to "My Friend's Hot Mom",
-        "cum-swapping-sis"          to "CumSwappingSis",
-        "family-strokes-the-series" to "Family Strokes: The Series",
-        "family-swap"               to "FamilySwap",
-        "moms-family-secrets"       to "MomsFamilySecrets",
-        "moms-boy-toy"              to "MomsBoyToy",
-    )
-    private val qtdNaInicio = 8
+    // ================================================================ ESTÚDIOS (arquivo Estudios.kt)
+    // A lista vem de estudios.md (raiz do repositório). Para mudar: edite estudios.md e rode
+    // "python tools/gerar_estudios.py". Cada estúdio vira um chip "Grupo · Nome" no Kototoro, e os
+    // do grupo Família formam a página inicial.
+    private class Estudio(val grupo: String, val nome: String, val slugs: List<String>, val videos: Int)
+
+    private val estudios: List<Estudio> = Estudios.lista.mapNotNull { linha ->
+        val p = linha.split("|")
+        if (p.size < 4) null
+        else Estudio(p[0], p[1], p[2].split(",").map { it.trim() }.filter { it.isNotBlank() }, p[3].toIntOrNull() ?: 0)
+    }.filter { it.slugs.isNotEmpty() }
+
+    // Família, do estúdio com mais vídeos para o com menos: os maiores aparecem primeiro na página inicial
+    private val estudiosFamilia: List<String> =
+        estudios.filter { it.grupo == "Família" }.sortedByDescending { it.videos }.flatMap { it.slugs }.distinct()
+
+    // A página inicial pega, a cada página que você rola, a página 1 de [porRodada] estúdios de família;
+    // quando passa por todos, volta ao primeiro pegando a página 2, e assim por diante.
+    // (Menor que no FPV+ porque aqui cada página do site é bem mais pesada.)
+    private val porRodada = 8
 
     private fun caminhoEstudio(slug: String) = "/posts?studio=$slug&sort=date"
-    private val marcaMeus = "meus-estudios"
+    private val marcaFamilia = "familia-rodada"
+    private val marcaEstudio = "estudio:"
 
-    // ================================================================ PÁGINA INICIAL
-    // Cada linha vira uma seção no Kototoro. Parâmetros que o site aceita em /posts:
+    // ================================================================ PÁGINA INICIAL E CHIPS
+    // No Kototoro cada linha abaixo vira um chip. Sem chip escolhido ele pede TODAS as linhas ao mesmo
+    // tempo; por isso só a primeira (Família) carrega nesse caso, e os chips respondem vazio (veja
+    // carregandoTudo()). Com um chip escolhido, só aquele estúdio é carregado.
+    // Parâmetros que o site aceita em /posts:
     //   sort     = date (recentes) | views (mais vistos) | rating (mais curtidos) | vazio (relevância)
     //   date     = day | week | month | year
     //   duration = under_5m | 5_20m | 20_45m | over_45m
     //   category = slug da categoria (ex.: big-tits)   actor = slug da atriz   studio = slug do estúdio
     override val mainPage = mainPageOf(
-        *(listOf(marcaMeus to "Meus estúdios (novos)") +
-            meusEstudios.take(qtdNaInicio).map { (slug, nome) -> caminhoEstudio(slug) to nome } +
+        *(listOf(marcaFamilia to "Família · (todos)") +
+            listOf("Família", "Lésbico", "Outros").flatMap { grupo ->
+                estudios.filter { it.grupo == grupo }.sortedBy { it.nome.lowercase() }
+                    .map { "$marcaEstudio${it.slugs.joinToString(",")}" to "$grupo · ${it.nome}" }
+            } +
             listOf(
-                "/posts?sort=date"            to "Novos (site todo)",
-                "/posts?sort=views&date=week" to "Mais vistos da semana (site todo)",
-            )).toTypedArray()
+                "/posts?sort=date"            to "Site · Novos",
+                "/posts?sort=views&date=week" to "Site · Mais vistos da semana",
+            )).distinctBy { it.second }.toTypedArray()
     )
 
     // Quantos vídeos relacionados mostrar na tela do vídeo (mais = carrega um pouco mais devagar)
@@ -285,7 +285,7 @@ class AllPornStream : MainAPI() {
 
     private val rxTotal = Regex("""numberOfItems\\?":(\d+)""")
 
-    // Guarda por 5 minutos as listas já baixadas. Assim a seção "Meus estúdios" e as seções de
+    // Guarda por 5 minutos as listas já baixadas. Assim a seção "Família" e os chips de
     // cada estúdio usam o mesmo download, em vez de baixar duas vezes.
     private class Entrada(val hora: Long, val resultado: CompletableDeferred<Pagina>, val dono: AtomicBoolean)
     private val guardadas = ConcurrentHashMap<String, Entrada>()
@@ -346,10 +346,51 @@ class AllPornStream : MainAPI() {
 
     // ================================================================ home
 
+    // Hora em que cada seção foi pedida. Sem chip escolhido, o Kototoro pede todas as seções de uma vez
+    // (mais de 100); com um chip, pede uma só. Assim dá para saber qual dos dois está acontecendo.
+    private val chegadas = ConcurrentLinkedQueue<Long>()
+
+    private fun marcaChegada(): Long {
+        val agora = System.currentTimeMillis()
+        chegadas.add(agora)
+        while (chegadas.peek()?.let { agora - it > 10_000 } == true) chegadas.poll()
+        return agora
+    }
+
+    /** true quando o Kototoro está pedindo todas as seções juntas (nenhum chip escolhido). */
+    private suspend fun carregandoTudo(minhaHora: Long): Boolean {
+        delay(400)   // dá tempo de os outros pedidos do mesmo lote chegarem
+        return chegadas.count { abs(it - minhaHora) <= 1500 } >= 3
+    }
+
+    /** Página inicial: roda por todos os estúdios de família, [porRodada] de cada vez (ver acima). */
+    private suspend fun familiaRodada(page: Int): Pagina {
+        val lotes = estudiosFamilia.chunked(porRodada)
+        if (lotes.isEmpty()) return Pagina(emptyList(), false)
+        val p = page.coerceAtLeast(1) - 1
+        val lote = lotes[p % lotes.size]
+        val paginaDoEstudio = p / lotes.size + 1
+        val r = misturaEstudios(lote, paginaDoEstudio)
+        // Ainda há o que mostrar enquanto houver lotes nesta volta ou algum estúdio com mais páginas
+        return Pagina(r.itens, p % lotes.size < lotes.size - 1 || r.temProxima || paginaDoEstudio < 3)
+    }
+
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        val hora = marcaChegada()
+        if (request.data != marcaFamilia && carregandoTudo(hora)) {
+            // Nenhum chip escolhido: só a seção Família carrega. "hasNext = true" para o Kototoro não
+            // marcar este chip como terminado (senão ele não abriria a página 2 quando você o escolher).
+            return newHomePageResponse(HomePageList(request.name, emptyList(), true), hasNext = true)
+        }
         val r = try {
-            if (request.data == marcaMeus) misturaEstudios(meusEstudios.take(qtdNaInicio).map { it.first }, page)
-            else listaDe(request.data, page)
+            when {
+                request.data == marcaFamilia -> familiaRodada(page)
+                request.data.startsWith(marcaEstudio) -> {
+                    val slugs = request.data.removePrefix(marcaEstudio).split(",").filter { it.isNotBlank() }
+                    if (slugs.size == 1) listaDe(caminhoEstudio(slugs[0]), page) else misturaEstudios(slugs, page)
+                }
+                else -> listaDe(request.data, page)
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -369,7 +410,7 @@ class AllPornStream : MainAPI() {
     //  atriz: nome ............ vídeos da atriz (mais recentes primeiro)
     //  estudio: nome .......... vídeos do estúdio
     //  tag: nome .............. vídeos da categoria
-    //  meus ................... todos os "meus estúdios" juntos, do mais novo para o mais antigo
+    //  familia (ou meus) ...... os estúdios de família, igual à página inicial
     //  No fim de qualquer busca dá para pôr a ordem:  "#vistos"  "#curtidos"  "#novos"  "#longos"
     //  Ex.: "atriz: cory chase #vistos"    "milf #longos"
 
@@ -418,11 +459,11 @@ class AllPornStream : MainAPI() {
         return null
     }
 
-    private val palavrasMeus = setOf("meus", "meus estudios", "meus estúdios", "#meus", "favoritos")
+    private val palavrasMeus = setOf("meus", "meus estudios", "meus estúdios", "#meus", "favoritos", "familia", "família", "#familia")
 
     override suspend fun search(query: String, page: Int): SearchResponseList {
         if (query.trim().lowercase() in palavrasMeus) {
-            val r = misturaEstudios(meusEstudios.map { it.first }, page)
+            val r = familiaRodada(page)
             return newSearchResponseList(r.itens.map { it.r }, hasNext = r.temProxima)
         }
         var q = query.trim()
