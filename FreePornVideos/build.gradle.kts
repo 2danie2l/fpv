@@ -1,4 +1,4 @@
-version = 25
+version = 26
 
 cloudstream {
     authors     = listOf("kerimmkirac", "2danie2l")
