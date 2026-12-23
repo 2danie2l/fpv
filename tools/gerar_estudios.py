@@ -18,7 +18,7 @@ ENTRADA = RAIZ / "estudios.md"
 SAIDAS = {
     1: (RAIZ / "FreePornVideos/src/main/kotlin/com/kerimmkirac/Estudios.kt", "com.kerimmkirac", "freepornvideos.xxx"),
     2: (RAIZ / "AllPornStream/src/main/kotlin/com/fpvplus/allpornstream/Estudios.kt", "com.fpvplus.allpornstream", "allpornstream.com"),
-    3: (RAIZ / "Perverzija/src/main/kotlin/com/fpvplus/perverzija/Estudios.kt", "com.fpvplus.perverzija", "tube.perverzija.com"),
+    3: (RAIZ / "PerverZijaPlus/src/main/kotlin/com/fpvplus/perverzijaplus/Estudios.kt", "com.fpvplus.perverzijaplus", "tube.perverzija.com"),
 }
 GRUPOS = {"família": "Família", "familia": "Família", "lésbico": "Lésbico", "lesbico": "Lésbico", "outros": "Outros"}
 RX_SLUG = re.compile(r"([^\s,()]+)\s*\((\d+)\)")
