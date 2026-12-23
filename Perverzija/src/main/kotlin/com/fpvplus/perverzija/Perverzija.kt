@@ -59,8 +59,11 @@ class Perverzija : MainAPI() {
 
     private val grupos = listOf("Família", "Lésbico", "Outros")
 
-    private fun idsDoGrupo(grupo: String): List<String> =
-        estudios.filter { it.grupo == grupo }.flatMap { it.ids }.distinct()
+    // "Lésbico+Outros" = os dois grupos juntos
+    private fun idsDoGrupo(grupo: String): List<String> {
+        val nomes = grupo.split("+").map { it.trim() }
+        return estudios.filter { it.grupo in nomes }.flatMap { it.ids }.distinct()
+    }
 
     // ================================================================ PÁGINA INICIAL E CHIPS
     // No Kototoro cada linha abaixo vira um chip. Sem chip escolhido ele pede TODAS as linhas ao mesmo
@@ -82,6 +85,7 @@ class Perverzija : MainAPI() {
             "novos"                     to "Site · Todos os vídeos (mais novos)",
             "${marcaGrupo}Lésbico"      to "Lésbico · (todos)",
             "${marcaGrupo}Outros"       to "Outros · (todos)",
+            "${marcaGrupo}Lésbico+Outros" to "Lésbico + Outros · (todos juntos)",
             "${marcaTag}12668"          to "Site · Family Taboo (todos os estúdios)",
         ) + grupos.flatMap { grupo ->
             estudios.filter { it.grupo == grupo }.sortedBy { it.nome.lowercase() }
@@ -344,7 +348,8 @@ class Perverzija : MainAPI() {
     private val palavrasGrupo = mapOf(
         "familia" to "Família", "#familia" to "Família", "meus" to "Família",
         "lesbico" to "Lésbico", "lesbicos" to "Lésbico", "#lesbico" to "Lésbico",
-        "outros" to "Outros", "#outros" to "Outros"
+        "outros" to "Outros", "#outros" to "Outros",
+        "lesbico e outros" to "Lésbico+Outros", "lesbico+outros" to "Lésbico+Outros"
     )
 
     /** Estúdio da lista com esse nome (ignora espaços, acentos e maiúsculas). Exato primeiro, depois "começa com". */
