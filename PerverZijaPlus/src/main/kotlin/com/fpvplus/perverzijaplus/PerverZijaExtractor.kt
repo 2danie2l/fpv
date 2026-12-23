@@ -48,15 +48,7 @@ open class PerverZijaExtractor : ExtractorApi() {
         val loader  = Regex("""m3u8_loader_url\s*=\s*`([^`]+)`""").find(page)?.groupValues?.get(1)
         val plainId = Regex("""video_id\s*=\s*`([^`]+)`""").find(page)?.groupValues?.get(1)
         if (loader != null && plainId != null) {
-            callback.invoke(newExtractorLink(
-                source = this.name,
-                name = this.name,
-                url = "$loader$plainId",
-                type = ExtractorLinkType.M3U8
-            ) {
-                this.referer = "$origin/"
-                this.headers = mapOf("User-Agent" to userAgent, "Referer" to "$origin/")
-            })
+            classico("$loader$plainId", origin, callback)
             return
         }
 
@@ -121,6 +113,77 @@ open class PerverZijaExtractor : ExtractorApi() {
                 this.quality = q
                 this.headers = headers
             })
+        }
+    }
+
+    // ---------------------------------------------------------------- player antigo (m3u8_loader_url)
+    // O player do app não consegue abrir as listas do xtremestream (xs1.php) direto: elas só respondem com
+    // Referer do player e o app não toca esses vídeos (testado em dez/2026, também na extensão do Kraptor123).
+    // Então a extensão baixa a lista principal e a lista de cada qualidade aqui mesmo (com Referer + navegador)
+    // e entrega ao player cópias servidas pelo LocalResourceServer. Os pedaços do vídeo (xspcdnNN.click/....html)
+    // são vídeo comum e abrem sem nada especial.
+    private val rxAltura = Regex("""RESOLUTION=\d+x(\d+)""")
+    private val rxUriChave = Regex("""URI="([^"]+)"""")
+
+    private fun absoluta(base: String, u: String): String = if (u.startsWith("http")) u else URI(base).resolve(u).toString()
+
+    private suspend fun classico(master: String, origin: String, callback: (ExtractorLink) -> Unit) {
+        val cab = mapOf("User-Agent" to userAgent, "Referer" to "$origin/", "Accept" to "*/*")
+        val textoMaster = app.get(master, headers = cab).text
+        if (!textoMaster.contains("#EXTM3U")) {
+            Log.e("PVZ", "lista principal estranha: ${textoMaster.take(80)}")
+            return
+        }
+
+        // Pares (altura, endereço da lista daquela qualidade). Se a lista já for de pedaços, usa ela mesma.
+        val linhas = textoMaster.lines().map { it.trim() }
+        val variantes = ArrayList<Pair<Int, String>>()
+        for ((i, l) in linhas.withIndex()) {
+            if (!l.startsWith("#EXT-X-STREAM-INF")) continue
+            val u = linhas.drop(i + 1).firstOrNull { it.isNotBlank() && !it.startsWith("#") } ?: continue
+            variantes.add((rxAltura.find(l)?.groupValues?.get(1)?.toIntOrNull() ?: 0) to absoluta(master, u))
+        }
+        if (variantes.isEmpty()) variantes.add(0 to master)
+
+        val cabPedacos = mapOf("User-Agent" to userAgent, "Referer" to "$origin/", "Origin" to origin, "Accept" to "*/*")
+        for ((altura, url) in variantes.distinctBy { it.first }.sortedByDescending { it.first }) {
+            try {
+                val texto = if (url == master) textoMaster else app.get(url, headers = cab).text
+                if (!texto.contains("#EXTINF")) continue
+                // Pedaços com endereço completo; chave (se houver) servida localmente
+                val lista = StringBuilder()
+                for (linha in texto.lines()) {
+                    val l = linha.trim()
+                    val saida = when {
+                        l.isBlank() -> l
+                        l.startsWith("#EXT-X-KEY") -> {
+                            val uri = rxUriChave.find(l)?.groupValues?.get(1)
+                            if (uri == null || uri.startsWith("http://127.0.0.1")) l
+                            else {
+                                val chave = app.get(absoluta(url, uri), headers = cab).okhttpResponse.body.bytes()
+                                l.replace(uri, LocalResourceServer.register(chave, "application/octet-stream", "key"))
+                            }
+                        }
+                        l.startsWith("#") -> l
+                        else -> absoluta(url, l)
+                    }
+                    lista.append(saida).append('\n')
+                }
+                val local = LocalResourceServer.register(lista.toString().toByteArray(), "application/vnd.apple.mpegurl", "m3u8")
+                callback.invoke(newExtractorLink(
+                    source = this.name,
+                    name = if (altura > 0) "${this.name} ${altura}p" else this.name,
+                    url = local,
+                    type = ExtractorLinkType.M3U8
+                ) {
+                    this.referer = "$origin/"
+                    if (altura > 0) this.quality = altura
+                    this.headers = cabPedacos
+                })
+            } catch (e: Throwable) {
+                if (e is kotlin.coroutines.cancellation.CancellationException) throw e
+                Log.e("PVZ", "qualidade ${altura}p falhou: ${e.message}")
+            }
         }
     }
 }
