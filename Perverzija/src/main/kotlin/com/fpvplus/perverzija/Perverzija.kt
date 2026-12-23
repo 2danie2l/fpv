@@ -74,15 +74,19 @@ class Perverzija : MainAPI() {
     private val marcaTag = "tag:"
     private val marcaFamilia = "${marcaGrupo}Família"
 
+    // Ordem dos chips: primeiro os que juntam muita coisa (Família, site todo, grupos), depois um por estúdio.
+    // A primeira linha (Família) é a que aparece ao abrir a extensão.
     override val mainPage = mainPageOf(
-        *(grupos.flatMap { grupo ->
-            listOf("$marcaGrupo$grupo" to "$grupo · (todos)") +
-                estudios.filter { it.grupo == grupo }.sortedBy { it.nome.lowercase() }
-                    .map { "$marcaCat${it.ids.joinToString(",")}" to "$grupo · ${it.nome}" }
-        } + listOf(
-            "novos"            to "Site · Novos",
-            "${marcaTag}12668" to "Site · Family Taboo (todos os estúdios)",
-        )).distinctBy { it.second }.toTypedArray()
+        *(listOf(
+            marcaFamilia                to "Família · (todos)",
+            "novos"                     to "Site · Todos os vídeos (mais novos)",
+            "${marcaGrupo}Lésbico"      to "Lésbico · (todos)",
+            "${marcaGrupo}Outros"       to "Outros · (todos)",
+            "${marcaTag}12668"          to "Site · Family Taboo (todos os estúdios)",
+        ) + grupos.flatMap { grupo ->
+            estudios.filter { it.grupo == grupo }.sortedBy { it.nome.lowercase() }
+                .map { "$marcaCat${it.ids.joinToString(",")}" to "$grupo · ${it.nome}" }
+        }).distinctBy { it.second }.toTypedArray()
     )
 
     // Vídeos por página (a API aceita até 100; 40 é um bom meio-termo entre rapidez e tamanho)
