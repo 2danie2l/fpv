@@ -95,7 +95,8 @@ open class PerverZijaExtractor : ExtractorApi() {
         val keyUri = LocalResourceServer.register(key, "application/octet-stream", "key")
         val headers = mapOf("User-Agent" to userAgent, "Referer" to "$origin/", "Origin" to origin, "Accept" to "*/*")
 
-        manifest.keys().asSequence().mapNotNull { it.toIntOrNull() }.sorted().forEach { q ->
+        // Da maior qualidade para a menor: o app abre o primeiro link, então o vídeo começa na melhor qualidade
+        manifest.keys().asSequence().mapNotNull { it.toIntOrNull() }.sortedDescending().forEach { q ->
             val entry = manifest.optJSONObject(q.toString()) ?: return@forEach
             val durs = entry.optJSONArray("durs") ?: return@forEach
             if (durs.length() == 0) return@forEach
