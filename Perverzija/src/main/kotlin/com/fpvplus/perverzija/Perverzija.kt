@@ -476,11 +476,21 @@ class Perverzija : MainAPI() {
 
         val player = playerDe(doc)
         val relacionados = itensDoHtml(doc, ignorar = url).take(qtdRelacionados)
+        // Vídeos no player novo (protegido) não tocam fora do site: avisa já na tela do vídeo.
+        // (O player fica em outro domínio, então esse pedido não conta no limite do perverzija.)
+        val protegido = player != null && try {
+            ehProtegido(htmlDoPlayer(player))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            false
+        }
 
         val plot = listOfNotNull(
             dataBr?.let { "Publicado em $it" },
             estudiosDoVideo.takeIf { it.isNotEmpty() }?.let { "Estúdio: ${it.joinToString(", ")}" },
-            if (player == null) "Aviso: não achei o player nesta página." else null
+            if (player == null) "Aviso: não achei o player nesta página." else null,
+            if (protegido) "⚠ Este vídeo usa o player protegido do site e não toca no app. Assista pelo site: $url" else null
         ).joinToString("\n").ifBlank { null }
 
         // Os dados do player vão junto (o loadLinks não precisa baixar a página de novo)
@@ -507,6 +517,15 @@ class Perverzija : MainAPI() {
         "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
     private val rxResolucao = Regex("""RESOLUTION=\d+x(\d+)""")
+
+    /** Página do player (só responde direito com Referer do perverzija e cara de navegador). */
+    private suspend fun htmlDoPlayer(player: String): String =
+        app.get(player, referer = "$mainUrl/", headers = mapOf("User-Agent" to agenteNavegador), timeout = 30L).text
+
+    // Desde dez/2026 parte dos vídeos usa um player novo ("FTK"): o vídeo chega embaralhado e só é
+    // montado dentro do navegador. Esses vídeos não tocam no app.
+    private fun ehProtegido(htmlPlayer: String): Boolean =
+        htmlPlayer.contains("XSFTK.boot") && !htmlPlayer.contains("m3u8_loader_url")
 
     /** Lista principal .m3u8 -> pares (altura, endereço da lista daquela qualidade). */
     private fun variantesDe(m3u8: String): List<Pair<Int, String>> {
@@ -536,12 +555,15 @@ class Perverzija : MainAPI() {
 
         // A página do player só mostra o vídeo quando o pedido diz que veio do perverzija
         val html = try {
-            app.get(player, referer = "$mainUrl/", headers = mapOf("User-Agent" to agenteNavegador), timeout = 30L).text
+            htmlDoPlayer(player)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.d("PVZ", "Player não respondeu: ${e.message}")
             ""
+        }
+        if (ehProtegido(html)) {
+            throw ErrorLoadingException("Este vídeo usa o player protegido do site e só toca no navegador. Abra pelo site: $pagina")
         }
         val loader = rxLoader.find(html)?.groupValues?.get(1)
         val videoId = rxVideoId.find(html)?.groupValues?.get(1)
