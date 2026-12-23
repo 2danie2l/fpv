@@ -9,7 +9,6 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.lagradost.api.Log
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
-import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
 import com.lagradost.cloudstream3.utils.*
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
@@ -56,21 +55,23 @@ class PerverZija : MainAPI() {
     // No Kototoro cada linha vira um chip. A primeira (Família) é a tela inicial.
     //   "grupo:<Grupo>"  vários estúdios misturados (um pedido só, pela API do site)
     //   "cat:<id>"       um estúdio (pela API do site)
-    //   endereço do site as seções originais do Kraptor123 (lidas da página, como na extensão dele)
+    //   "api:<filtro>"   seções do site pela API (mesmas seções da extensão do Kraptor123, mas leves)
+    //                    IDs do site: 18894 = Full Porn Movies, 10530 = Featured scenes, tag 40294 = 4K Quality
     private val marcaGrupo = "grupo:"
     private val marcaCat = "cat:"
+    private val marcaApi = "api:"
     private val marcaFamilia = "${marcaGrupo}Família"
 
     override val mainPage = mainPageOf(
         *(listOf(
             marcaFamilia                         to "Família · (todos)",
-            "${mainUrl}/studio"                  to "Site · Todos os vídeos (mais novos)",
+            "${marcaApi}categories_exclude=18894" to "Site · Todos os vídeos (mais novos)",
             "${marcaGrupo}Lésbico"               to "Lésbico · (todos)",
             "${marcaGrupo}Outros"                to "Outros · (todos)",
             "${marcaGrupo}Lésbico+Outros"        to "Lésbico + Outros · (todos juntos)",
-            "${mainUrl}/featured-scenes"         to "Site · Featured Scenes",
-            "${mainUrl}/tag/4k-quality/"         to "Site · 4K Quality",
-            "${mainUrl}/full-movie/"             to "Site · Full Movie",
+            "${marcaApi}categories=10530"        to "Site · Featured Scenes",
+            "${marcaApi}tags=40294"              to "Site · 4K Quality",
+            "${marcaApi}categories=18894"        to "Site · Full Movie",
         ) + grupos.flatMap { grupo ->
             estudios.filter { it.grupo == grupo }.sortedBy { it.nome.lowercase() }
                 .map { "$marcaCat${it.ids.joinToString(",")}" to "$grupo · ${it.nome}" }
@@ -185,8 +186,9 @@ class PerverZija : MainAPI() {
             when {
                 data.startsWith(marcaGrupo) -> listaApi(filtroCats(idsDoGrupo(data.removePrefix(marcaGrupo))), page)
                 data.startsWith(marcaCat) -> listaApi(filtroCats(data.removePrefix(marcaCat).split(",")), page)
+                data.startsWith(marcaApi) -> listaApi(data.removePrefix(marcaApi), page)
                 else -> {
-                    // Seções originais do Kraptor123: lê a página do site
+                    // Endereço de página do site (reserva): lê a página, como na extensão do Kraptor123
                     val document = if (page == 1) documento("${data}/") else documento("${data}/page/$page/")
                     val home = document.select("div.col-md-3").mapNotNull { it.toMainPageResult() }
                     Pagina(home, home.isNotEmpty())
@@ -316,7 +318,15 @@ class PerverZija : MainAPI() {
             return newSearchResponseList(r.itens, hasNext = r.temProxima)
         }
 
-        // Texto livre: igual à extensão do Kraptor123
+        // Texto livre: pela API (leve, com miniatura e fim de lista certo). Se a API falhar, usa a página do site.
+        try {
+            val r = listaApi("search=${enc(q)}&orderby=relevance", page)
+            return newSearchResponseList(r.itens, hasNext = r.temProxima)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.d("PVZ+", "busca pela API falhou (${e.message}), usando a página do site")
+        }
         val document = if (page == 1) {
             documento("${mainUrl}/?s=${enc(q)}")
         } else {
@@ -326,50 +336,94 @@ class PerverZija : MainAPI() {
         return newSearchResponseList(aramaCevap, hasNext = aramaCevap.isNotEmpty())
     }
 
-    // ================================================================ tela do vídeo (do Kraptor123)
+    // ================================================================ tela do vídeo
+    // Uma só leitura da página do vídeo: dela saem os detalhes e o endereço do player, que vai guardado nos
+    // dados do vídeo. Assim, ao dar play, a extensão não baixa a página (500-800 KB) de novo.
+    // Os detalhes vêm do cabeçalho da página: og:description = "Estúdios | Atrizes | Tags",
+    // article:published_time = data, e o bloco JSON-LD traz a duração ("PT40M11S").
+
+    private val rxDuracao = Regex(""""duration"\s*:\s*"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?"""")
+    private val rxPlayer = Regex("""https?://[a-z0-9.-]+\.xtremestream\.xyz/player/index\.php\?data=[a-zA-Z0-9]+""")
+
+    /** Endereço do player: o iframe do xtremestream; se não houver, o primeiro iframe da página (como no Kraptor123). */
+    private fun playerDe(doc: Document): String? {
+        val iframes = doc.select("iframe[src]").map { it.attr("abs:src").ifBlank { it.attr("src") } }
+        return iframes.firstOrNull { it.contains("xtremestream") && it.contains("index.php") }
+            ?: rxPlayer.find(doc.html())?.value
+            ?: iframes.firstOrNull { it.startsWith("http") && !it.contains("discord.com") }
+    }
+
+    /**
+     * Vídeos relacionados que a própria página do vídeo mostra. Hoje ficam em "div.xs-related-item": o título
+     * certo é o texto do bloco (a imagem vem com o título do vídeo atual, erro do site). Reserva: "div.video-item".
+     */
+    private fun relacionadosDe(doc: Document, atual: String): List<SearchResponse> =
+        (doc.select("div.xs-related-item").ifEmpty { doc.select("div.video-item") }).mapNotNull { el ->
+            val a = el.selectFirst(".item-thumbnail a[href]") ?: el.selectFirst("a[href]") ?: return@mapNotNull null
+            val link = a.attr("abs:href").ifBlank { return@mapNotNull null }
+            if (link == atual || !link.startsWith(mainUrl)) return@mapNotNull null
+            val img = el.selectFirst("img")
+            val titulo = (if (el.hasClass("xs-related-item")) listOf(el.text()) else emptyList()) +
+                listOf(a.attr("title"), img?.attr("title").orEmpty(), img?.attr("alt").orEmpty())
+            val tituloBom = titulo.firstOrNull { it.isNotBlank() } ?: return@mapNotNull null
+            newMovieSearchResponse(tituloLimpo(tituloBom), link, TvType.NSFW) {
+                this.posterUrl = listOf("src", "data-src").map { img?.attr(it).orEmpty() }.firstOrNull { it.startsWith("http") }
+            }
+        }.distinctBy { it.url }.take(18)
 
     override suspend fun load(url: String): LoadResponse? {
         val document = documento(url)
+        fun meta(p: String) = document.selectFirst("meta[property=$p]")?.attr("content")?.trim()?.takeIf { it.isNotBlank() }
 
-        val title           = document.selectFirst("h1")?.text()?.trim() ?: return null
-        val poster          = fixUrlNull(document.selectFirst("meta[property=og:image]")?.attr("content"))
-        val description     = document.selectFirst("meta[property=og:description]")?.attr("content")?.trim()
-        val year            = document.selectFirst("div.extra span.C a")?.text()?.trim()?.toIntOrNull()
-        val tags            = document.select("div.item-tax-list div:has(strong:contains(tags)) a").map { it.text() }
-        val score           = document.selectFirst("span.dt_rating_vgs")?.text()?.trim()
-        val duration        = document.selectFirst("span.runtime")?.text()?.split(" ")?.first()?.trim()?.toIntOrNull()
-        val recommendations = document.select("div.srelacionados article").mapNotNull { it.toRecommendationResult() }
-        val actors          = document.select("div.item-tax-list div:has(strong:contains(stars)) a").map { Actor(it.text()) }
-        val trailer         = Regex("""embed\/(.*)\?rel""").find(document.html())?.groupValues?.get(1)?.let { "https://www.youtube.com/embed/$it" }
+        val title = (document.selectFirst("h1")?.text()?.trim()?.takeIf { it.isNotBlank() }
+            ?: meta("og:title")?.removePrefix("Watch ")?.substringBeforeLast(" | Perverzija"))
+            ?: return null
 
-        return newMovieLoadResponse(tituloLimpo(title), url, TvType.NSFW, url) {
-            this.posterUrl       = poster
-            this.plot            = description
-            this.year            = year
-            this.tags            = tags
-            this.score           = Score.from10(score)
-            this.duration        = duration
-            this.recommendations = recommendations
-            addActors(actors)
-            addTrailer(trailer)
+        // og:description = "Estúdios | Atrizes | Tags"
+        val partes = meta("og:description")?.split(" | ").orEmpty()
+        fun lista(i: Int) = partes.getOrNull(i)?.split(",")?.map { tituloLimpo(it) }?.filter { it.isNotBlank() }.orEmpty()
+        val estudiosDoVideo = lista(0).filterNot { it.equals("Featured scenes", true) }
+        val atrizes = lista(1)
+        val tagsDoSite = lista(2)
+
+        val data = meta("article:published_time")?.take(10)?.takeIf { it.length == 10 && it[4] == '-' }
+        val minutos = rxDuracao.find(document.html())?.let { d ->
+            val h = d.groupValues[1].toIntOrNull() ?: 0
+            val mi = d.groupValues[2].toIntOrNull() ?: 0
+            val s = d.groupValues[3].toIntOrNull() ?: 0
+            (h * 3600 + mi * 60 + s + 30) / 60
+        }?.takeIf { it > 0 }
+
+        val plot = listOfNotNull(
+            data?.let { "Publicado em ${it.substring(8, 10)}/${it.substring(5, 7)}/${it.substring(0, 4)}" },
+            estudiosDoVideo.takeIf { it.isNotEmpty() }?.let { "Estúdio: ${it.joinToString(", ")}" },
+            atrizes.takeIf { it.isNotEmpty() }?.let { "Atrizes: ${it.joinToString(", ")}" }
+        ).joinToString("\n").ifBlank { null }
+
+        val player = playerDe(document)
+        val dados = mapper.writeValueAsString(mapOf("u" to url, "p" to (player ?: "")))
+
+        return newMovieLoadResponse(tituloLimpo(title), url, TvType.NSFW, dados) {
+            this.posterUrl       = fixUrlNull(meta("og:image"))
+            this.plot            = plot
+            this.year            = data?.take(4)?.toIntOrNull()
+            this.tags            = (estudiosDoVideo + tagsDoSite.take(25)).distinct()
+            this.duration        = minutos
+            this.recommendations = relacionadosDe(document, url)
+            addActors(atrizes.map { Actor(it) })
         }
-    }
-
-    private fun Element.toRecommendationResult(): SearchResponse? {
-        val title     = this.selectFirst("a img")?.attr("alt") ?: return null
-        val href      = fixUrlNull(this.selectFirst("a")?.attr("href")) ?: return null
-        val posterUrl = fixUrlNull(this.selectFirst("a img")?.attr("data-src"))
-
-        return newMovieSearchResponse(title, href, TvType.NSFW) { this.posterUrl = posterUrl }
     }
 
     // ================================================================ player (do Kraptor123)
 
     override suspend fun loadLinks(data: String, isCasting: Boolean, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit): Boolean {
         Log.d("PVZ+", "data = ${data}")
-        val document = documento(data)
-
-        val iframe = document.selectFirst("iframe")?.attr("src").toString()
+        // Dados novos: {"u": página, "p": player}. Dados antigos (favoritos de antes): só o endereço da página.
+        val no = if (data.trimStart().startsWith("{")) try { mapper.readTree(data) } catch (e: Exception) { null } else null
+        val pagina = no?.path("u")?.asText("")?.ifBlank { null } ?: data
+        val iframe = no?.path("p")?.asText("")?.ifBlank { null }
+            ?: playerDe(documento(pagina))
+            ?: throw ErrorLoadingException("PerverZija+: não achei o player nesta página.")
 
         Log.d("PVZ+", "iframe = ${iframe}")
 
