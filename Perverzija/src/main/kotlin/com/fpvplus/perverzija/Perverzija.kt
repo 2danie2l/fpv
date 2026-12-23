@@ -22,7 +22,7 @@ import kotlin.coroutines.cancellation.CancellationException
 import kotlin.math.abs
 
 /*
- * Perverzija+  (tube.perverzija.com) — v1
+ * Perverzija+  (tube.perverzija.com) — v6
  *
  * COMO FUNCIONA
  *  - O site é um WordPress com a API aberta (/wp-json/wp/v2/). As listas de vídeos vêm dela: um pedido
@@ -33,9 +33,9 @@ import kotlin.math.abs
  *  - O site tem Cloudflare e bloqueia (erro 429) quem faz muitos pedidos seguidos. Por isso todos os
  *    pedidos ao site passam por uma fila: um de cada vez, com [intervalo] entre eles, e se o site bloquear
  *    a extensão espera [esperaBloqueio] e tenta mais uma vez.
- *  - A página do vídeo é lida em HTML (a API não traz o player). O vídeo fica no player xtremestream:
- *    a página dele tem "m3u8_loader_url" + "video_id", que juntos dão o endereço do vídeo (HLS).
- *    O player só responde se o pedido disser que veio do perverzija (Referer).
+ *  - A página do vídeo é lida em HTML (a API não traz o player). O vídeo fica no player xtremestream,
+ *    que entrega o vídeo criptografado em pedaços; quem monta o vídeo é o PerverzijaExtractor
+ *    (baseado na extensão PerverZija de @Kraptor123, repo Kraptor123/Cs-GizliKeyif).
  *  - Atrizes não aparecem na API; a busca "atriz:" lê a página /stars/<nome>/ do site.
  */
 class Perverzija : MainAPI() {
@@ -476,21 +476,11 @@ class Perverzija : MainAPI() {
 
         val player = playerDe(doc)
         val relacionados = itensDoHtml(doc, ignorar = url).take(qtdRelacionados)
-        // Vídeos no player novo (protegido) não tocam fora do site: avisa já na tela do vídeo.
-        // (O player fica em outro domínio, então esse pedido não conta no limite do perverzija.)
-        val protegido = player != null && try {
-            ehProtegido(htmlDoPlayer(player))
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            false
-        }
 
         val plot = listOfNotNull(
             dataBr?.let { "Publicado em $it" },
             estudiosDoVideo.takeIf { it.isNotEmpty() }?.let { "Estúdio: ${it.joinToString(", ")}" },
-            if (player == null) "Aviso: não achei o player nesta página." else null,
-            if (protegido) "⚠ Este vídeo usa o player protegido do site e não toca no app. Assista pelo site: $url" else null
+            if (player == null) "Aviso: não achei o player nesta página." else null
         ).joinToString("\n").ifBlank { null }
 
         // Os dados do player vão junto (o loadLinks não precisa baixar a página de novo)
@@ -508,38 +498,10 @@ class Perverzija : MainAPI() {
     }
 
     // ================================================================ player (xtremestream)
+    // O vídeo é montado pelo PerverzijaExtractor (baseado no da extensão PerverZija de @Kraptor123):
+    // o player novo entrega o vídeo criptografado em pedaços, e o extrator monta uma playlist que o app toca.
 
-    private val rxLoader = Regex("""m3u8_loader_url\s*=\s*[`'"]([^`'"]+)[`'"]""")
-    private val rxVideoId = Regex("""video_id\s*=\s*[`'"]([^`'"]+)[`'"]""")
-
-    // Identificação de navegador (Chrome no Android) para o player não achar que é robô
-    private val agenteNavegador =
-        "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
-
-    private val rxResolucao = Regex("""RESOLUTION=\d+x(\d+)""")
-
-    /** Página do player (só responde direito com Referer do perverzija e cara de navegador). */
-    private suspend fun htmlDoPlayer(player: String): String =
-        app.get(player, referer = "$mainUrl/", headers = mapOf("User-Agent" to agenteNavegador), timeout = 30L).text
-
-    // Desde dez/2026 parte dos vídeos usa um player novo ("FTK"): o vídeo chega embaralhado e só é
-    // montado dentro do navegador. Esses vídeos não tocam no app.
-    private fun ehProtegido(htmlPlayer: String): Boolean =
-        htmlPlayer.contains("XSFTK.boot") && !htmlPlayer.contains("m3u8_loader_url")
-
-    /** Lista principal .m3u8 -> pares (altura, endereço da lista daquela qualidade). */
-    private fun variantesDe(m3u8: String): List<Pair<Int, String>> {
-        val linhas = m3u8.lines().map { it.trim() }
-        val lista = ArrayList<Pair<Int, String>>()
-        for ((i, l) in linhas.withIndex()) {
-            if (!l.startsWith("#EXT-X-STREAM-INF")) continue
-            val url = linhas.drop(i + 1).firstOrNull { it.isNotBlank() && !it.startsWith("#") } ?: continue
-            if (!url.startsWith("http")) continue
-            val altura = rxResolucao.find(l)?.groupValues?.get(1)?.toIntOrNull() ?: continue
-            lista.add(altura to url)
-        }
-        return lista.distinctBy { it.first }
-    }
+    private val extrator = PerverzijaExtractor()
 
     override suspend fun loadLinks(
         data: String,
@@ -553,74 +515,14 @@ class Perverzija : MainAPI() {
             ?: playerDe(Jsoup.parse(pede(pagina).texto, mainUrl))
             ?: throw ErrorLoadingException("Não achei o player deste vídeo.")
 
-        // A página do player só mostra o vídeo quando o pedido diz que veio do perverzija
-        val html = try {
-            htmlDoPlayer(player)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.d("PVZ", "Player não respondeu: ${e.message}")
-            ""
+        var achou = false
+        val contar: (ExtractorLink) -> Unit = { achou = true; callback(it) }
+        if (player.contains("xtremestream") && player.contains("index.php")) {
+            extrator.getUrl(player, "$mainUrl/", subtitleCallback, contar)
         }
-        if (ehProtegido(html)) {
-            throw ErrorLoadingException("Este vídeo usa o player protegido do site e só toca no navegador. Abra pelo site: $pagina")
-        }
-        val loader = rxLoader.find(html)?.groupValues?.get(1)
-        val videoId = rxVideoId.find(html)?.groupValues?.get(1)
-            ?: Regex("""[?&]data=([^&]+)""").find(player)?.groupValues?.get(1)
-
-        if (loader != null && videoId != null) {
-            val m3u8 = if (loader.contains(videoId)) loader else loader + videoId
-            // O Cloudflare do player bloqueia (403) as listas .m3u8 pedidas sem "Referer" do player ou com
-            // cara de robô. Os pedaços do vídeo (MPEG-TS com nome .html, em xspcdnNN.click) não exigem nada.
-            // Por isso todos os links levam Referer + User-Agent de navegador.
-            val cabecalhos = mapOf("Referer" to player, "User-Agent" to agenteNavegador, "Accept" to "*/*")
-
-            // Lê a lista principal aqui mesmo e entrega cada qualidade separada (1080p, 720p, 480p...)
-            val qualidades = try {
-                val resp = app.get(m3u8, headers = cabecalhos, timeout = 30L)
-                if (resp.code != 200 || !resp.text.contains("#EXTM3U")) {
-                    Log.d("PVZ", "Lista principal respondeu ${resp.code}: ${resp.text.take(80)}")
-                    emptyList<Pair<Int, String>>()
-                } else variantesDe(resp.text)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.d("PVZ", "Lista principal falhou: ${e.message}")
-                emptyList<Pair<Int, String>>()
-            }
-
-            for ((altura, url) in qualidades.sortedByDescending { it.first }) {
-                callback.invoke(
-                    newExtractorLink(
-                        source = "Perverzija",
-                        name = "Perverzija ${altura}p",
-                        url = url,
-                        type = ExtractorLinkType.M3U8
-                    ) {
-                        this.referer = player
-                        this.quality = altura
-                        this.headers = cabecalhos
-                    }
-                )
-            }
-            // A lista principal também (o player escolhe a qualidade sozinho)
-            callback.invoke(
-                newExtractorLink(
-                    source = "Perverzija",
-                    name = "Perverzija (automático)",
-                    url = m3u8,
-                    type = ExtractorLinkType.M3U8
-                ) {
-                    this.referer = player
-                    this.headers = cabecalhos
-                }
-            )
-            return true
-        }
-
-        // Reserva: talvez o CloudStream conheça o player
-        Log.d("PVZ", "Não achei m3u8_loader_url no player: $player")
-        return loadExtractor(player, "$mainUrl/", subtitleCallback, callback)
+        // Outro player (ou o xtremestream falhou): tenta os extratores que o CloudStream já conhece
+        if (!achou) loadExtractor(player, "$mainUrl/", subtitleCallback, contar)
+        if (!achou) Log.d("PVZ", "Nenhum link de vídeo saiu do player: $player")
+        return achou
     }
 }
