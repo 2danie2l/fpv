@@ -373,12 +373,20 @@ class PerverZija : MainAPI() {
 
         Log.d("PVZ+", "iframe = ${iframe}")
 
+        // Conta os links entregues: se nenhum sair, mostra na tela o motivo em vez de "An error occurred"
+        var links = 0
+        val contar: (ExtractorLink) -> Unit = { links++; callback(it) }
+
         // O endereço do XtremeStream muda (perv., moviekh., pervl2.); não dá para confiar num só
         if (iframe.contains("xtremestream") && iframe.contains("index.php")) {
-            PerverZijaExtractor().getUrl(iframe, "${mainUrl}/", subtitleCallback, callback)
+            val extrator = PerverZijaExtractor()
+            extrator.getUrl(iframe, "${mainUrl}/", subtitleCallback, contar)
+            if (links == 0) throw ErrorLoadingException("PerverZija+ não conseguiu o vídeo: ${extrator.diag}".take(600))
         } else {
-            loadExtractor(iframe, "${mainUrl}/", subtitleCallback, callback)
+            loadExtractor(iframe, "${mainUrl}/", subtitleCallback, contar)
+            if (links == 0) throw ErrorLoadingException("PerverZija+: player desconhecido nesta página: ${iframe.take(120)}")
         }
+        Log.d("PVZ+", "links entregues: $links")
 
         return true
     }
