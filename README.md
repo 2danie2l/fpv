@@ -2,7 +2,13 @@
 
 Only for users aged 18 or older.
 
-CloudStream / Kototoro provider for freepornvideos.xxx.
+Extensões CloudStream para o app Kototoro:
+
+| Extensão | Site | Pasta |
+|---|---|---|
+| FPV+ | freepornvideos.xxx | `FreePornVideos/` |
+| All Porn Stream+ | allpornstream.com | `AllPornStream/` |
+| PerverZija+ | tube.perverzija.com | `PerverZijaPlus/` |
 
 ## Instalação
 
@@ -41,8 +47,14 @@ Baseada na extensão PerverZija de @Kraptor123 (repo Kraptor123/Cs-GizliKeyif): 
 
 Acrescentado:
 - Página inicial com os vídeos mais novos de **todos** os estúdios de família juntos (um pedido só por página, pela API do site).
-- Chips: `Família · (todos)`, `Site · Todos os vídeos`, `Lésbico · (todos)`, `Outros · (todos)`, `Lésbico + Outros`, as seções do Kraptor123 (Featured, 4K, Full Movie) e um chip para cada estúdio seu.
+- Chips: `Família · (todos)`, `Site · Todos os vídeos`, `Lésbico · (todos)`, `Outros · (todos)`, `Lésbico + Outros`, `Site · Featured`, `Site · 4K`, `Site · Full Movie` e um chip para cada estúdio seu. Todas as listas vêm da API do site (respostas pequenas, com miniatura).
 - Busca: texto livre; `estudio: perv mom, dad crush` (vários juntos); `atriz: penny barber`; `tag: stepmom`; `familia`, `lesbico`, `outros`.
+- Tela do vídeo: atrizes, estúdio, tags, data, duração e vídeos relacionados. A página do vídeo é baixada uma vez só (o endereço do player fica guardado para o play).
+- Vídeos: o site usa dois players do xtremestream, e os dois tocam:
+  - **criptografado (FTK)**, a maioria: a extensão pega a chave e monta o vídeo;
+  - **antigo** (`m3u8_loader_url`): a extensão baixa as listas do vídeo.
+  - Nos dois casos as listas são entregues ao player por um servidor local no próprio celular (`127.0.0.1`), e a maior qualidade vem primeiro.
+- Se um vídeo não abrir, aparece "PerverZija+ não conseguiu o vídeo: ..." com o passo em que parou.
 - O site bloqueia quem faz muitos pedidos seguidos: a extensão faz um pedido de cada vez e, se for bloqueada, espera 15 s e tenta de novo.
 
 ## Mudar os estúdios (chips e página inicial)
