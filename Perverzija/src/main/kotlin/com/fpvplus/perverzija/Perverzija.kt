@@ -502,7 +502,25 @@ class Perverzija : MainAPI() {
     private val rxLoader = Regex("""m3u8_loader_url\s*=\s*[`'"]([^`'"]+)[`'"]""")
     private val rxVideoId = Regex("""video_id\s*=\s*[`'"]([^`'"]+)[`'"]""")
 
-    private fun origem(u: String): String = Regex("""^(https?://[^/]+)""").find(u)?.groupValues?.get(1) ?: u
+    // Identificação de navegador (Chrome no Android) para o player não achar que é robô
+    private val agenteNavegador =
+        "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+
+    private val rxResolucao = Regex("""RESOLUTION=\d+x(\d+)""")
+
+    /** Lista principal .m3u8 -> pares (altura, endereço da lista daquela qualidade). */
+    private fun variantesDe(m3u8: String): List<Pair<Int, String>> {
+        val linhas = m3u8.lines().map { it.trim() }
+        val lista = ArrayList<Pair<Int, String>>()
+        for ((i, l) in linhas.withIndex()) {
+            if (!l.startsWith("#EXT-X-STREAM-INF")) continue
+            val url = linhas.drop(i + 1).firstOrNull { it.isNotBlank() && !it.startsWith("#") } ?: continue
+            if (!url.startsWith("http")) continue
+            val altura = rxResolucao.find(l)?.groupValues?.get(1)?.toIntOrNull() ?: continue
+            lista.add(altura to url)
+        }
+        return lista.distinctBy { it.first }
+    }
 
     override suspend fun loadLinks(
         data: String,
@@ -518,7 +536,7 @@ class Perverzija : MainAPI() {
 
         // A página do player só mostra o vídeo quando o pedido diz que veio do perverzija
         val html = try {
-            app.get(player, referer = "$mainUrl/", timeout = 30L).text
+            app.get(player, referer = "$mainUrl/", headers = mapOf("User-Agent" to agenteNavegador), timeout = 30L).text
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -531,15 +549,49 @@ class Perverzija : MainAPI() {
 
         if (loader != null && videoId != null) {
             val m3u8 = if (loader.contains(videoId)) loader else loader + videoId
+            // O Cloudflare do player bloqueia (403) as listas .m3u8 pedidas sem "Referer" do player ou com
+            // cara de robô. Os pedaços do vídeo (MPEG-TS com nome .html, em xspcdnNN.click) não exigem nada.
+            // Por isso todos os links levam Referer + User-Agent de navegador.
+            val cabecalhos = mapOf("Referer" to player, "User-Agent" to agenteNavegador, "Accept" to "*/*")
+
+            // Lê a lista principal aqui mesmo e entrega cada qualidade separada (1080p, 720p, 480p...)
+            val qualidades = try {
+                val resp = app.get(m3u8, headers = cabecalhos, timeout = 30L)
+                if (resp.code != 200 || !resp.text.contains("#EXTM3U")) {
+                    Log.d("PVZ", "Lista principal respondeu ${resp.code}: ${resp.text.take(80)}")
+                    emptyList<Pair<Int, String>>()
+                } else variantesDe(resp.text)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.d("PVZ", "Lista principal falhou: ${e.message}")
+                emptyList<Pair<Int, String>>()
+            }
+
+            for ((altura, url) in qualidades.sortedByDescending { it.first }) {
+                callback.invoke(
+                    newExtractorLink(
+                        source = "Perverzija",
+                        name = "Perverzija ${altura}p",
+                        url = url,
+                        type = ExtractorLinkType.M3U8
+                    ) {
+                        this.referer = player
+                        this.quality = altura
+                        this.headers = cabecalhos
+                    }
+                )
+            }
+            // A lista principal também (o player escolhe a qualidade sozinho)
             callback.invoke(
                 newExtractorLink(
                     source = "Perverzija",
-                    name = "Perverzija (xtremestream)",
+                    name = "Perverzija (automático)",
                     url = m3u8,
                     type = ExtractorLinkType.M3U8
                 ) {
                     this.referer = player
-                    this.headers = mapOf("Origin" to origem(player))
+                    this.headers = cabecalhos
                 }
             )
             return true
