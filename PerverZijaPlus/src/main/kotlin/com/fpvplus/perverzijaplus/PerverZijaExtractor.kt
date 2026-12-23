@@ -26,17 +26,25 @@ open class PerverZijaExtractor : ExtractorApi() {
 
     private val userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36"
 
+    /** O que aconteceu em cada passo (vai para o log e, se o vídeo não abrir, aparece na tela). */
+    val diag = StringBuilder()
+
+    private fun nota(s: String) {
+        Log.d("PVZ", s)
+        diag.append(s.take(160)).append(" | ")
+    }
+
     override suspend fun getUrl(
         url: String,
         referer: String?,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
-        Log.d("PVZ", "url = $url")
+        nota("url = $url")
         try {
             resolve(url, referer, callback)
         } catch (e: Throwable) {
-            Log.e("PVZ", "failed: ${e::class.java.name}: ${e.message}")
+            nota("failed: ${e::class.java.name}: ${e.message}")
         }
     }
 
@@ -45,6 +53,7 @@ open class PerverZijaExtractor : ExtractorApi() {
         val origin = "${uri.scheme}://${uri.host}"
 
         val page = app.get(url, referer = referer ?: "https://tube.perverzija.com/", headers = mapOf("User-Agent" to userAgent)).text
+        nota("player ${page.length} letras, antigo=${page.contains("m3u8_loader_url")}, ftk=${page.contains("XSFTK.boot")}")
         val loader  = Regex("""m3u8_loader_url\s*=\s*`([^`]+)`""").find(page)?.groupValues?.get(1)
         val plainId = Regex("""video_id\s*=\s*`([^`]+)`""").find(page)?.groupValues?.get(1)
         if (loader != null && plainId != null) {
@@ -54,12 +63,12 @@ open class PerverZijaExtractor : ExtractorApi() {
 
         val boot = Regex("""XSFTK\.boot\(\s*["']([^"']+)["']\s*,\s*["']([^"']+)["']""").find(page)
         if (boot == null) {
-            Log.e("PVZ", "player token not found")
+            nota("player token not found")
             return
         }
         val videoId = boot.groupValues[1]
         val token = boot.groupValues[2]
-        Log.d("PVZ", "boot videoId = $videoId")
+        nota("boot videoId = $videoId")
 
         fun api(op: String) = "$origin/player/proto_api.php?data=$videoId&op=$op&vt=${URLEncoder.encode(token, "UTF-8")}"
         val apiHeaders = mapOf("User-Agent" to userAgent, "Referer" to url, "X-XS-P" to "1")
@@ -67,7 +76,7 @@ open class PerverZijaExtractor : ExtractorApi() {
         val key = app.get(api("key"), headers = apiHeaders).okhttpResponse.body.bytes()
         val raw = app.get(api("manifest"), headers = apiHeaders).okhttpResponse.body.bytes()
 
-        Log.d("PVZ", "key = ${key.size} bytes, manifest = ${raw.size} bytes")
+        nota("key = ${key.size} bytes, manifest = ${raw.size} bytes")
         val mask = MessageDigest.getInstance("SHA-256").digest("M|$videoId|$token".toByteArray())
         val manifest = JSONObject(String(ByteArray(raw.size) { (raw[it].toInt() xor mask[it % mask.size].toInt()).toByte() }))
 
@@ -78,11 +87,11 @@ open class PerverZijaExtractor : ExtractorApi() {
             else -> emptyList()
         }
         if (hosts.isEmpty()) {
-            Log.e("PVZ", "CDN list not found")
+            nota("CDN list not found")
             return
         }
 
-        Log.d("PVZ", "cdn hosts = ${hosts.size}, qualities = ${manifest.keys().asSequence().toList()}")
+        nota("cdn hosts = ${hosts.size}, qualities = ${manifest.keys().asSequence().toList()}")
         val keyUri = LocalResourceServer.register(key, "application/octet-stream", "key")
         val headers = mapOf("User-Agent" to userAgent, "Referer" to "$origin/", "Origin" to origin, "Accept" to "*/*")
 
@@ -102,7 +111,7 @@ open class PerverZijaExtractor : ExtractorApi() {
             }
             val playlistUri = LocalResourceServer.register(playlist.toByteArray(), "application/vnd.apple.mpegurl", "m3u8")
 
-            Log.d("PVZ", "emit ${q}p playlist length = ${playlistUri.length}")
+            nota("emit ${q}p playlist length = ${playlistUri.length}")
             callback.invoke(newExtractorLink(
                 source = this.name,
                 name = "${this.name} ${q}p",
@@ -129,9 +138,11 @@ open class PerverZijaExtractor : ExtractorApi() {
 
     private suspend fun classico(master: String, origin: String, callback: (ExtractorLink) -> Unit) {
         val cab = mapOf("User-Agent" to userAgent, "Referer" to "$origin/", "Accept" to "*/*")
-        val textoMaster = app.get(master, headers = cab).text
+        val respMaster = app.get(master, headers = cab)
+        val textoMaster = respMaster.text
+        nota("lista principal ${respMaster.code}, ${textoMaster.length} letras")
         if (!textoMaster.contains("#EXTM3U")) {
-            Log.e("PVZ", "lista principal estranha: ${textoMaster.take(80)}")
+            nota("lista principal estranha: ${textoMaster.take(80)}")
             return
         }
 
@@ -148,8 +159,11 @@ open class PerverZijaExtractor : ExtractorApi() {
         val cabPedacos = mapOf("User-Agent" to userAgent, "Referer" to "$origin/", "Origin" to origin, "Accept" to "*/*")
         for ((altura, url) in variantes.distinctBy { it.first }.sortedByDescending { it.first }) {
             try {
-                val texto = if (url == master) textoMaster else app.get(url, headers = cab).text
-                if (!texto.contains("#EXTINF")) continue
+                val texto = if (url == master) textoMaster else app.get(url, headers = cab).let { r ->
+                    nota("lista ${altura}p ${r.code}")
+                    r.text
+                }
+                if (!texto.contains("#EXTINF")) { nota("lista ${altura}p sem pedaços: ${texto.take(60)}"); continue }
                 // Pedaços com endereço completo; chave (se houver) servida localmente
                 val lista = StringBuilder()
                 for (linha in texto.lines()) {
@@ -182,7 +196,7 @@ open class PerverZijaExtractor : ExtractorApi() {
                 })
             } catch (e: Throwable) {
                 if (e is kotlin.coroutines.cancellation.CancellationException) throw e
-                Log.e("PVZ", "qualidade ${altura}p falhou: ${e.message}")
+                nota("qualidade ${altura}p falhou: ${e.message}")
             }
         }
     }
