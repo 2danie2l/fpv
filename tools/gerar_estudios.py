@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Lê estudios.md (raiz do repositório) e gera Estudios.kt nas duas extensões.
+"""Lê estudios.md (raiz do repositório) e gera Estudios.kt nas três extensões.
 
 Uso (na raiz do repositório):   python tools/gerar_estudios.py
 
 estudios.md tem uma seção por grupo ("## Família (92)", "## Lésbico (11)", "## Outros bons (55)")
-e uma tabela: | Estúdio | Slug freepornvideos | Slug allpornstream |
+e uma tabela: | Estúdio | Slug freepornvideos | Slug allpornstream | Perverzija |
 Cada célula de slug é "slug (vídeos)", vários separados por vírgula, "não achado" ou "slug (0, vazio)".
+Na coluna Perverzija a célula é "slug#ID (vídeos)"; a extensão usa só o ID (número da categoria no site).
 Estúdios "não achado" ou vazios num site ficam de fora da extensão daquele site.
 """
 import re
@@ -17,6 +18,7 @@ ENTRADA = RAIZ / "estudios.md"
 SAIDAS = {
     1: (RAIZ / "FreePornVideos/src/main/kotlin/com/kerimmkirac/Estudios.kt", "com.kerimmkirac", "freepornvideos.xxx"),
     2: (RAIZ / "AllPornStream/src/main/kotlin/com/fpvplus/allpornstream/Estudios.kt", "com.fpvplus.allpornstream", "allpornstream.com"),
+    3: (RAIZ / "Perverzija/src/main/kotlin/com/fpvplus/perverzija/Estudios.kt", "com.fpvplus.perverzija", "tube.perverzija.com"),
 }
 GRUPOS = {"família": "Família", "familia": "Família", "lésbico": "Lésbico", "lesbico": "Lésbico", "outros": "Outros"}
 RX_SLUG = re.compile(r"([^\s,()]+)\s*\((\d+)\)")
@@ -53,13 +55,15 @@ def main():
             if coluna - 1 >= len(cels):
                 continue
             slugs = [(s, int(n)) for s, n in RX_SLUG.findall(cels[coluna - 1]) if int(n) > 0]
+            if coluna == 3:   # perverzija: "slug#ID" -> ID
+                slugs = [(s.split("#")[-1], n) for s, n in slugs if "#" in s and s.split("#")[-1].isdigit()]
             if not slugs:
                 continue
             itens.append((grupo, nome, ",".join(s for s, _ in slugs), sum(n for _, n in slugs)))
         corpo = "\n".join(f'        "{esc(g)}|{esc(n)}|{esc(s)}|{v}",' for g, n, s, v in itens)
         arquivo.write_text(
             "// ARQUIVO GERADO por tools/gerar_estudios.py a partir de estudios.md - não edite na mão.\n"
-            f"// Estúdios de {site}. Cada linha: \"Grupo|Nome|slug1,slug2|vídeos\".\n"
+            f"// Estúdios de {site}. Cada linha: \"Grupo|Nome|{'id1,id2' if coluna == 3 else 'slug1,slug2'}|vídeos\".\n"
             "// Viram os chips do Kototoro (\"Grupo · Nome\"); os do grupo Família também formam a página inicial.\n\n"
             f"package {pacote}\n\n"
             "object Estudios {\n"
