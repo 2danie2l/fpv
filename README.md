@@ -35,17 +35,15 @@ Baseado na extensão FreePornVideos de @kerimmkirac.
   - ordem no fim: `#vistos`, `#curtidos`, `#novos`, `#longos` (ex.: `milf #longos`)
 - Mais rápido: baixa a versão compacta das páginas (RSC do Next.js) e, no vídeo, só o começo da página. Os players são testados todos ao mesmo tempo.
 
-## Perverzija+ (tube.perverzija.com)
+## PerverZija+ (tube.perverzija.com)
 
-- Página inicial com os vídeos mais novos de **todos** os estúdios de família juntos (um pedido só por página).
-- Chips por grupo, incluindo `Família · (todos)`, `Lésbico · (todos)` e `Outros · (todos)`, mais `Site · Novos` e `Site · Family Taboo`.
-- Busca:
-  - `estudio: perv mom, dad crush, sis loves me` → vídeos desses estúdios juntos, do mais novo para o mais antigo
-  - `atriz: penny barber`, `tag: stepmom` (aceita várias tags separadas por vírgula)
-  - `familia`, `lesbico`, `outros` → todos os estúdios do grupo
-  - texto livre; `#antigos` no fim inverte a ordem
-- Usa a API do WordPress do site (pedidos pequenos). O site bloqueia quem faz muitos pedidos seguidos, por isso a extensão faz um pedido de cada vez e, se for bloqueada, espera 15 s e tenta de novo.
-- Vídeo: player xtremestream (HLS).
+Baseada na extensão PerverZija de @Kraptor123 (repo Kraptor123/Cs-GizliKeyif): seções do site, busca por texto, tela do vídeo e o player (vídeos criptografados montados por um servidor local no próprio app) vêm dela.
+
+Acrescentado:
+- Página inicial com os vídeos mais novos de **todos** os estúdios de família juntos (um pedido só por página, pela API do site).
+- Chips: `Família · (todos)`, `Site · Todos os vídeos`, `Lésbico · (todos)`, `Outros · (todos)`, `Lésbico + Outros`, as seções do Kraptor123 (Featured, 4K, Full Movie) e um chip para cada estúdio seu.
+- Busca: texto livre; `estudio: perv mom, dad crush` (vários juntos); `atriz: penny barber`; `tag: stepmom`; `familia`, `lesbico`, `outros`.
+- O site bloqueia quem faz muitos pedidos seguidos: a extensão faz um pedido de cada vez e, se for bloqueada, espera 15 s e tenta de novo.
 
 ## Mudar os estúdios (chips e página inicial)
 
