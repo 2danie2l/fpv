@@ -35,15 +35,27 @@ Baseado na extensão FreePornVideos de @kerimmkirac.
   - ordem no fim: `#vistos`, `#curtidos`, `#novos`, `#longos` (ex.: `milf #longos`)
 - Mais rápido: baixa a versão compacta das páginas (RSC do Next.js) e, no vídeo, só o começo da página. Os players são testados todos ao mesmo tempo.
 
+## Perverzija+ (tube.perverzija.com)
+
+- Página inicial com os vídeos mais novos de **todos** os estúdios de família juntos (um pedido só por página).
+- Chips por grupo, incluindo `Família · (todos)`, `Lésbico · (todos)` e `Outros · (todos)`, mais `Site · Novos` e `Site · Family Taboo`.
+- Busca:
+  - `estudio: perv mom, dad crush, sis loves me` → vídeos desses estúdios juntos, do mais novo para o mais antigo
+  - `atriz: penny barber`, `tag: stepmom` (aceita várias tags separadas por vírgula)
+  - `familia`, `lesbico`, `outros` → todos os estúdios do grupo
+  - texto livre; `#antigos` no fim inverte a ordem
+- Usa a API do WordPress do site (pedidos pequenos). O site bloqueia quem faz muitos pedidos seguidos, por isso a extensão faz um pedido de cada vez e, se for bloqueada, espera 15 s e tenta de novo.
+- Vídeo: player xtremestream (HLS).
+
 ## Mudar os estúdios (chips e página inicial)
 
-A lista fica em `estudios.md`, na raiz do repositório: uma seção por grupo (`## Família`, `## Lésbico`, `## Outros bons`) e uma tabela com o slug de cada estúdio em cada site. Depois de editar, na raiz do repositório:
+A lista fica em `estudios.md`, na raiz do repositório: uma seção por grupo (`## Família`, `## Lésbico`, `## Outros bons`) e uma tabela com o slug de cada estúdio em cada site (no Perverzija, `slug#ID`). Depois de editar, na raiz do repositório:
 
 ```
 python tools/gerar_estudios.py
 ```
 
-Isso reescreve os dois `Estudios.kt`. Depois é só subir a versão no `build.gradle.kts` de cada extensão, commit + push.
+Isso reescreve os três `Estudios.kt`. Depois é só subir a versão no `build.gradle.kts` de cada extensão, commit + push.
 
 Por que só a seção Família carrega ao abrir: sem chip escolhido, o Kototoro pede todas as seções ao mesmo tempo. A extensão percebe isso e faz os chips responderem vazio nesse momento; quando você escolhe um chip, só aquele estúdio carrega.
 
