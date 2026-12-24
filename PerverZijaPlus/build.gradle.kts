@@ -1,5 +1,5 @@
 // Baseado na extensão PerverZija de @Kraptor123 (repo Kraptor123/Cs-GizliKeyif).
-version = 5
+version = 6
 
 cloudstream {
     authors     = listOf("kraptor", "2danie2l")
