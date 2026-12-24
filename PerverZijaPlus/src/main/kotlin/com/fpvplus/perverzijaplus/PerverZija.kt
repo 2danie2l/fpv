@@ -436,6 +436,11 @@ class PerverZija : MainAPI() {
             val extrator = PerverZijaExtractor()
             extrator.getUrl(iframe, "${mainUrl}/", subtitleCallback, contar)
             if (links == 0) throw ErrorLoadingException("PerverZija+ não conseguiu o vídeo: ${extrator.diag}".take(600))
+        } else if (iframe.contains("peeplayer.") || iframe.contains("peestream.")) {
+            // Alguns vídeos usam o player PeePlayer (peeplayer.com/e/<código>) em vez do XtremeStream
+            val extrator = PeePlayerExtractor()
+            extrator.extrair(iframe, "${mainUrl}/", contar)
+            if (links == 0) throw ErrorLoadingException("PerverZija+ (PeePlayer) não conseguiu o vídeo: ${extrator.diag}".take(600))
         } else {
             loadExtractor(iframe, "${mainUrl}/", subtitleCallback, contar)
             if (links == 0) throw ErrorLoadingException("PerverZija+: player desconhecido nesta página: ${iframe.take(120)}")
