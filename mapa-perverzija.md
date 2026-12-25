@@ -1,12 +1,12 @@
 # Mapa do site tube.perverzija.com (base para a extensão)
 
-Versão 1: 24/12/2026. Junta duas fontes:
-1. **Navegação ao vivo** no site (rotas, busca, API, ordenações, 404, limites).
+Versão 2: 24/12/2026. Tudo o que estava marcado como "falta testar" na versão 1 foi testado (seção 14). Junta duas fontes:
+1. **Navegação ao vivo** no site (rotas, busca, API, ordenações, limites) e nos players, **com vídeos tocando de verdade**.
 2. **Código real** de 9 páginas salvas por você: inicial, busca (páginas 1 e 2), um vídeo, tags, estúdios, atrizes, favoritos e o banco de dados (db.perverzija.com).
 
 Legenda: ✅ confirmado · ⚠️ não confirmado (testar)
 
-> O funcionamento do **player** (os dois tipos do XtremeStream e o servidor local) continua no guia que você já tem, o `mapa-perverzija.md` do repositório. Aqui só entra o que é novo sobre ele (seção 9).
+> O passo a passo da criptografia do **player** continua no guia que você já tem, o `mapa-perverzija.md` do repositório. Aqui entra o que é novo sobre ele (seção 9).
 
 ---
 
@@ -26,6 +26,8 @@ O site tem endereços internos que respondem em JSON, bem mais leves que as pág
 | Dados de vídeos pelo ID (favoritos) | `admin-ajax.php?action=wpfp_meta&full=1&ids=...` (seção 5) | ~108 KB por 48 |
 | Endereço do player | sai da **prévia** que já vem no JSON (seção 9) | nada a baixar |
 
+**Velocidade:** o `/pg-search.php` aceita um pedido atrás do outro. O `/wp-json` bloqueia rápido (seção 12). Sempre que der, prefira o primeiro.
+
 ---
 
 ## 1. Base
@@ -37,7 +39,7 @@ O site tem endereços internos que respondem em JSON, bem mais leves que as pág
 | Proteção | **Cloudflare** ✅ (limites na seção 12) |
 | Idioma | só inglês ✅ |
 | Login | não precisa ✅ |
-| Cookies | não precisa: todos os testes foram feitos sem enviar cookie ✅ |
+| Cookies | não precisa ✅. A busca, o `wpfp_meta` e o Trending também responderam **fora do navegador**, sem cookie e de outra rede ✅ |
 | Total de vídeos | 114.723 em 24/12/2026 ✅ |
 | Número (ID) do vídeo | é o ID do post do WordPress; o mesmo número vale no site, no `/wp-json`, na busca e no banco de dados ✅ |
 | Títulos | `Estúdio – Atriz(es) – Título` ✅ (na busca em JSON vem com `-` comum; no HTML vem com `–`) |
@@ -50,29 +52,29 @@ Página N = acrescentar `page/N/` no fim. As listas em HTML trazem **64 vídeos 
 
 | Página | URL | Observação |
 |---|---|---|
-| Início | `/` e `/page/2/` | 1.793 páginas |
+| Início | `/` e `/page/2/` | diz ter 1.793 páginas, mas **só abre até a 1.700** (depois volta para o início) |
 | Trending | `/trending/` | montada por script; use a seção 5 |
 | Featured | `/featured-scenes/` | categoria 10530, 11 páginas |
 | Só cenas (sem filmes) | `/studio/` | categoria 9276 |
 | Um estúdio | `/studio/{rede}/{estudio}/` | ex.: `/studio/teamskeet/pervmom/` |
-| Uma rede | `/studio/{rede}/` | ex.: `/studio/teamskeet/` |
+| Uma rede | `/studio/{rede}/` | ex.: `/studio/teamskeet/` = 122 páginas |
 | Estúdio sem saber a rede | `/studio/{estudio}/` ou `/?category_name={estudio}` | os dois levam ao endereço certo ✅ |
-| Filmes completos | `/full-movie/` · `/full-movie/erotic-movies/` | categoria 18894 |
+| Filmes completos | `/full-movie/` · `/full-movie/erotic-movies/` | categoria 18894, 43 páginas · categoria 43122, só 3 filmes |
 | VR | `/vr/` | categoria 40509, 5 páginas |
-| Uma tag | `/tag/{slug}/` | ex.: `/tag/milf/` = 330 páginas; 4K = `/tag/4k-quality/` (tag 40294); legendados = `/tag/subtitles/` |
+| Uma tag | `/tag/{slug}/` | ex.: `/tag/milf/` = 330 páginas; 4K = `/tag/4k-quality/` (tag 40294); legendados = `/tag/subtitles/` (tag 42260, 92 páginas) |
 | Uma atriz | `/stars/{slug}/` | também serve para atores |
 | Listas completas | `/studios/` · `/stars/` · `/tags/` | seção 8 |
 | Busca | `/?s={texto}` | **a página vem vazia**: os vídeos são colocados por script (seção 3) |
 | Busca avançada | `/advanced-search/` | leva para `/?s=&filters=1` |
-| Um vídeo | `/{slug}/` | sem número no endereço; `/?p={ID}` é o link curto do WordPress |
+| Um vídeo | `/{slug}/` | sem número no endereço; `/?p={ID}` leva ao vídeo certo ✅ |
 | Favoritos | `/your-favourite-videos/` | seção 10 |
-| RSS | `/feed/`, e também `/tag/{slug}/feed/`, `/stars/{slug}/feed/` | |
+| RSS | `/feed/`, e também `/tag/{slug}/feed/`, `/stars/{slug}/feed/` | 30 vídeos cada ✅ |
 
-**Endereço que não existe** (vídeo, atriz ou página depois da última) → resposta **404** de verdade ✅. Mais simples que no freepornvideos: basta olhar o código da resposta.
+**Endereço que não existe** (vídeo, atriz, ou página depois da última de um estúdio) → resposta **404** de verdade ✅. **Exceção:** no início, da página 1.701 em diante o site responde 200 e mostra a **página 1 de novo**. Confira o endereço final.
 
 ### Ordem nas páginas HTML
 `?orderby=date` · `title` · `view` · `like` · `comment` (ex.: `/studio/?orderby=view` = mais vistos) ✅
-⚠️ Com `?orderby=view` a página **veio sem paginação** (só os 64 primeiros), e a página 2 com `orderby` caiu na verificação do Cloudflare. Para ordenar, use o `sort` da seção 3.
+**Só serve para a primeira página.** A página 2 com `orderby` foi bloqueada pelo Cloudflare nas duas vezes que tentei (um estúdio e uma tag), e em `/studio/` nem existe botão de próxima. Para ordenar, use o `sort` da seção 3.
 
 ---
 
@@ -89,14 +91,14 @@ Página N = acrescentar `page/N/` no fim. As listas em HTML trazem **64 vídeos 
 | Parâmetro | Valores |
 |---|---|
 | `q` | texto (pode ser vazio) |
-| `sort` | `rel` (relevância) · `newest` (adicionados há pouco) · `release` (data de lançamento) · `views` · `views30` (em alta nos últimos 30 dias) · `likes` · `longest` · `shortest` ✅ (lista informada pelo próprio site) |
+| `sort` | `rel` (relevância) · `newest` (adicionados há pouco) · `release` (data de lançamento) · `views` · `views30` (em alta nos últimos 30 dias) · `likes` · `longest` · `shortest`. **Com filtro e sem texto, as 7 ordens funcionam certinho** (conferi 48 vídeos em cada uma) ✅. **Com texto, não:** a relevância vem antes e a ordem sai misturada ✅ |
 | `page` / `per_page` | `per_page` vai de **12 a 48**; fora disso o site ajusta sozinho ✅ |
-| `f_studio` | slug do estúdio. Vários separados por vírgula = **qualquer um** deles ✅ |
+| `f_studio` | slug do estúdio. Vários separados por vírgula = **qualquer um** deles ✅. Para uma **rede inteira**, use `f_cat`: `f_studio=teamskeet` devolve só 4 vídeos ✅ |
 | `f_cat` | slug de categoria: rede (`teamskeet`), estúdio, `featured-scenes`, `vr`, `full-movie`. Vários = **qualquer um** ✅ |
 | `f_star` | slug da atriz. Vários = vídeos com **todas** juntas ✅ |
 | `f_tag` | slug da tag. Vários = vídeos com **todas** ✅ |
 | `f_dur` | `0-15` · `15-30` · `30-60` · `60+` em minutos (no endereço, o `+` vira `%2B`) ✅ |
-| `f_days` | `7` ou `30` (últimos dias) |
+| `f_days` | só `7` ou `30` (últimos dias). Outro número é ignorado ✅ |
 | `gender` | `f` · `m` · `t` · `all`: muda só a lista de atrizes sugeridas nos filtros, **não** muda os vídeos ✅ |
 
 Filtros de tipos diferentes se somam (ex.: PervMom + Cory Chase + MILF = 4 vídeos) ✅.
@@ -129,7 +131,7 @@ Cada item de `hits`:
 | `release_date` | data de lançamento no estúdio (falta em uns 17% dos que vi) |
 | `views_total`, `views_30d`, `likes` | números |
 
-- `spotlight` vem preenchido quando o texto é o nome exato de uma atriz ou estúdio (testei com "Cory Chase"): traz `type`, `slug`, `url`, `photo`, `scene_count`. **Ótimo para abrir a atriz direto.**
+- `spotlight` vem preenchido quando o texto é o nome de uma atriz ou estúdio (testei "Cory Chase", "pervmom" e "perv mom") ✅: traz `type`, `slug`, `url`, `photo`, `scene_count`. **Ótimo para abrir a atriz direto**, e resolve o problema da ordem: achou o `slug`, refaça o pedido com `f_star` ou `f_studio` e sem texto.
 - `facets` traz as atrizes, tags e estúdios mais comuns naquele resultado, com a contagem.
 
 ### Sugestões enquanto digita ✅
@@ -138,7 +140,7 @@ Cada item de `hits`:
 
 ### Procurar o slug de um estúdio, atriz ou tag ✅
 `/pg-search.php?mode=facet_search&facet=studio&fq=perv%20mom&q=` → acha `pervmom` mesmo com espaço no nome.
-`facet` = `studio`, `stars` ou `tags`. Para atores, some `&gender=all`.
+`facet` = `studio`, `stars` ou `tags`. Em `stars`, o padrão mostra só mulheres; com `&gender=all` aparecem os homens também, e cada nome vem com `g` (`f`, `m`) ✅.
 
 ---
 
@@ -152,10 +154,11 @@ Cada item de `hits`:
 | Vídeos com uma tag | `/posts?tags=6030` |
 | Descobrir o ID | `/categories?slug=pervmom&_fields=id,name,slug,count,parent` · `/tags?slug=milf` |
 
-- Total no cabeçalho `X-WP-Total`, páginas em `X-WP-TotalPages`. Página depois da última → **400** ✅
+- Total no cabeçalho `X-WP-Total`, páginas em `X-WP-TotalPages`. Página depois da última → **400** ✅. Vai até o fim do site, sem corte (abri a página 2.800) ✅
 - **Atrizes não existem aqui** (só categorias e tags) ✅. Mas dá para saber quais são: peça o campo `class_list`, que traz `stars-cory-chase`, `category-pervmom`, `tag-milf` ✅
 - `date` vem no horário da Europa (hoje, 1 hora à frente do UTC). Use `date_gmt` ✅
 - **Peso:** com capa (`_embed=wp:featuredmedia`), 40 vídeos = **408 KB**. Sem capa, com `_fields=id,date_gmt,link,title,class_list`, 40 vídeos = **47 KB** ✅
+- **Limite de velocidade medido** ✅: com 1,2 s entre os pedidos (a fila atual da extensão), **5 de 8 foram bloqueados**. Com 2,5 s, 4 de 8. Com 4 s, 1 de 6. Com **5,5 s, nenhum**.
 - Dica: pedir a lista leve e depois buscar capa, duração e prévia de todos de uma vez com o `wpfp_meta` (seção 5). Dá uns 140 KB em vez de 408 KB, em dois pedidos.
 
 ---
@@ -166,7 +169,7 @@ Todos começam com `/wp-admin/admin-ajax.php?action=` e respondem em JSON.
 
 | Para quê | Endereço |
 |---|---|
-| **Dados de vídeos pelo ID** | `wpfp_meta&full=1&ids=244381,1263266` (o site manda até 300 de uma vez; testei com 48). ID que não existe simplesmente não volta |
+| **Dados de vídeos pelo ID** | `wpfp_meta&full=1&ids=244381,1263266` (**até 300 de uma vez**; pedi 400 e vieram 300) ✅. ID que não existe simplesmente não volta |
 | **Trending** | `pg_f_trend&c=ww&p=w` → 60 vídeos. `p` = `d` (dia), `w` (semana), `m` (mês). `c` = `ww` (mundo) ou o país: `br`, `us`, `in`, `de`, `gb`, `fr`, `it`, `es`, `mx`, `jp`... (30 países) |
 | Estúdios, atrizes e tags em alta | `pg_f_trend_termini&c=br&p=m` → `s` (estúdios), `z` (atrizes, com foto em `i`), `t` (tags) |
 | **Relacionados** | `pg_f_traka&m=1&v=rel&p={ID}&t=&o=0&n=12` |
@@ -174,7 +177,8 @@ Todos começam com `/wp-admin/admin-ajax.php?action=` e respondem em JSON.
 | Mais do estúdio | `pg_f_traka&m=1&v=studio&p={ID}&t={slug-estudio}&o=0&n=24` |
 | Atrizes mais populares | `pg_f_zvijezde` → 2.273 itens `["cory-chase","Cory Chase",582]` |
 
-No `pg_f_traka`: `o` = a partir de qual vídeo (0, 24, 48...), `n` = quantos (**máximo 24**). O cabeçalho `X-PG-Vise` diz se tem mais (`1`) ou acabou (`0`) ✅. Ele **não tem o corte de 1.000** da busca.
+No `pg_f_traka`: `o` = a partir de qual vídeo (0, 24, 48...), `n` = quantos (**máximo 24**). O cabeçalho `X-PG-Vise` diz se tem mais (`1`) ou acabou (`0`) ✅. 
+**Cuidado:** ele vai só até o vídeo **2.000**. Com `o` maior que isso, repete para sempre os mesmos vídeos e continua dizendo `X-PG-Vise: 1` ✅. Pare em 2.000.
 
 Formato de cada vídeo nesses endereços:
 
@@ -285,14 +289,39 @@ prévia:  https://pervl5.xtremestream.xyz/player/video_preview/690bb330e5e7e3e07
 player:  https://pervl5.xtremestream.xyz/player/index.php?data=690bb330e5e7e3e07867fafc4d32ec82
 ```
 
-Comparei os dois em 8 páginas: **512 de 512 vídeos iguais**, em mais de 10 servidores. (Ao todo vi 16 nomes: `j2`, `perv`, `pervl1` a `pervl11`, `pervm1`, `moviekh`, `xporn`.) Como a prévia já vem em todos os JSON (`preview_mp4` ou `pv`), a extensão pode ir direto da lista para o player e **economizar mais de 500 KB por vídeo**.
+Assim a extensão vai direto da lista para o player e **economiza mais de 500 KB por vídeo**.
 
-**Quando não vem prévia** (9 de 423 na busca, 7 dos seus 561 favoritos), aí sim é preciso abrir a página do vídeo. Nos dois que abri, o player era de outro site:
+### Testado com vídeo de verdade ✅
 
-| Player | Exemplo | Na extensão hoje |
+| Teste | Resultado |
+|---|---|
+| Endereço montado = endereço da página (8 páginas) | 512 de 512 |
+| O player abre o vídeo **certo** (duração do player = duração no site) | 57 de 57, em 16 servidores |
+| Tocar num player HLS comum, com a lista montada como a extensão monta | 5 de 5: criptografado em 480p, 1080p e 2160p; antigo em 720p e 1080p. O tempo andou e pular para o meio funcionou (o 2160p demorou um pouco para engrenar) |
+
+Servidores vistos: `j2`, `perv`, `pervl1` a `pervl11`, `pervm1`, `moviekh`, `xporn`. O player **antigo** só apareceu no `pervl10` e em parte do `pervl11`. O exemplo de player antigo do seu guia (`8b519f19...`) já virou criptografado: o site está convertendo aos poucos.
+
+### ❗ O mesmo código existe em servidores diferentes, com vídeos diferentes ✅
+O código é só o número interno do vídeo **naquele servidor**. Exemplo: `690bb330...` tem 33 min no `pervl5` (o certo) e 28 min no `j2` (**outro vídeo**).
+- **Nunca trocar o servidor** do endereço, nem como plano B quando um falha.
+- Se for guardar algo pelo código, guarde **servidor + código** juntos.
+
+### ❗ Vídeo fora do ar ✅
+De uns 200 vídeos sorteados em todos os servidores, **2 estavam fora do ar** (os dois no `pervl2`). O site mostra "Video temporarily unavailable" e, por baixo, entrega um **aviso de 7 segundos no lugar do vídeo**. A extensão atual tocaria esse aviso como se fosse o vídeo.
+- **Como detectar:** o HTML do player contém `temporarily unavailable`. Os players bons não têm esse texto (extrator 7 da seção 13, certo em 10 de 10).
+- O certo é mostrar "Vídeo fora do ar no site".
+
+### Vídeos sem prévia: outro player ✅
+São poucos (9 de 423 na busca, 7 dos seus 561 favoritos). Abri os 16:
+
+| Player | Quantos | Resultado |
 |---|---|---|
-| PeePlayer | `https://peeplayer.com/e/6exTSg65WeiA` | já tem extrator próprio |
-| MixDrop | `//mixdrop.to/e/6q38n4k7hlewo6v` | depende do extrator geral do CloudStream ⚠️ |
+| **PeePlayer** (`https://peeplayer.com/e/...`) | 9 | **os 9 tocam** |
+| **MixDrop** (`//mixdrop.to/e/...`) | 7 | **os 7 foram apagados** ("We can't find the video"). Não tem conserto: mostrar "vídeo apagado na origem" |
+
+**PeePlayer tem dois formatos de lista** no mesmo endereço (`/m/{número}/native.m3u8`):
+1. **Simples** (5 dos 9): a lista já traz os pedaços do vídeo.
+2. **Com áudio separado** (4 dos 9): traz uma linha `#EXT-X-MEDIA:TYPE=AUDIO,...,URI="..."` e outra lista só de vídeo (`native_video.m3u8`). O código atual da extensão foi escrito só para o formato 1: precisa tratar esse também, senão pode falhar ou ficar sem som.
 
 O botão **Download** do site tem limite diário e checa bloqueador de anúncio. Não serve para a extensão.
 
@@ -327,16 +356,16 @@ Ficam **só no navegador** (localStorage), não numa conta: no navegador do Clau
 | Endereço | Para quê |
 |---|---|
 | `/scenes/{ID}` | ficha de um vídeo: **o ID é o mesmo do tube** ✅ |
-| `/scenes?ids=1,2,3` | até 100 de uma vez |
+| `/scenes?ids=1,2,3` | até 100 de uma vez. ID que não existe não volta ✅ |
 | `/scenes?performer={slug}&tag={slug}&studio={slug}&q=texto` | busca. Também aceita `kind` (`scene`, `movie`, `vr`), `released_after`, `released_before`, `min_duration`, `max_duration`; `per_page` até 100 |
 | `sort` | `-added` · `-release_date` · `-duration` · `relevance` (sem o `-` = ordem contrária) |
 | `/performers/{slug}` | ficha da atriz: foto, nascimento, medidas, biografia |
 | `/studios?network={slug}` · `/networks` · `/tags` | listas |
 
-**Vantagens:** separa homem de mulher (`gender`), tem data de lançamento e tem limite próprio, bem mais folgado que o do tube.
+**Vantagens:** separa homem de mulher (`/performers?gender=female` = 13.966, `male` = 2.793 ✅), tem data de lançamento e tem limite próprio, bem mais folgado que o do tube.
 
 **Problemas para a extensão:**
-1. **Nem toda cena tem vídeo no tube.** Só dá para assistir quando `urls.watch` vem preenchido. Nas 100 cenas mais novas do PervMom, 80 tinham.
+1. **Nem toda cena tem vídeo no tube.** Só dá para assistir quando `urls.watch` vem preenchido. Quantas tinham, das mais novas: PervMom 80 de 100, busca "stepmom" 51 de 100, Abella Danger 25 de 50.
 2. **Não traz a prévia nem o player.** Precisa completar com o `wpfp_meta`.
 3. `studio` aceita **um** só (com dois separados por vírgula, volta zero).
 4. Não tem views nem curtidas.
@@ -347,15 +376,18 @@ Ficam **só no navegador** (localStorage), não numa conta: no navegador do Clau
 
 ## 12. Armadilhas ✅
 
-1. **429 do Cloudflare.** Dois pedidos seguidos ao `/wp-json`, logo depois de dois ao `admin-ajax`, já foram bloqueados. No `/pg-search.php` fiz mais de 20 pedidos com ~1,7 s de intervalo e nenhum foi bloqueado. Manter a fila de 1,2 s da extensão.
+1. **429 do Cloudflare.** No `/wp-json`, a fila de 1,2 s da extensão **não basta**: 5 de 8 pedidos bloqueados. Sem bloqueio, só com ~5,5 s entre eles. No `/pg-search.php`, 12 de 12 passaram com meio segundo de intervalo. Vale usar a busca em JSON para tudo que couber em 5 estúdios.
 2. **A página "Just a moment..."** (verificação do Cloudflare) vem como HTML, com código 403 ou 429. Antes de ler o JSON, confira se a resposta não começa com `<`.
 3. **`/?s=texto` não traz vídeo nenhum no HTML.** Na extensão atual, a reserva da busca ("se a API falhar, usa a página do site") lê essa página e **vai voltar vazia**. Trocar por `/pg-search.php`.
-4. **Página depois da última** no `/pg-search.php` repete a última (seção 3).
+4. **Listas que nunca acabam:** o `/pg-search.php` repete a última página, o `pg_f_traka` trava no vídeo 2.000 e o início em HTML volta para a página 1 depois da 1.700. Sempre conferir se os IDs já apareceram.
 5. **Só 5 valores por filtro**, sem aviso (seção 3).
 6. **Anúncios** (`.cr-mix-nat`, `.f-ad-card`, `#cr-srch-top`) só aparecem na página montada pelo navegador. Não vêm no HTML do servidor nem no JSON.
 7. **Capa pequena:** a busca só dá a capa original. Trocar o final por `-520x293.jpg` funcionou em 50 de 64, então não é confiável. Para capa leve certa, use o `ss` do `wpfp_meta`.
 8. **Atores e atrizes vêm juntos** em `stars`. Para separar, use o `gender` do banco de dados.
-9. O servidor do player muda de vídeo para vídeo: nunca fixar.
+9. **Nunca trocar nem fixar o servidor do player:** o mesmo código abre outro vídeo em outro servidor (seção 9).
+10. **`sort` com texto não ordena** (seção 3).
+11. **Vídeo fora do ar** toca um aviso de 7 segundos (seção 9).
+12. O player **fecha a aba** quando é aberto sozinho no navegador. Para testar, use a página `/player/no_video.html` do mesmo servidor.
 
 ---
 
@@ -364,11 +396,12 @@ Ficam **só no navegador** (localStorage), não numa conta: no navegador do Clau
 | Extrator | Testado em | Resultado |
 |---|---|---|
 | `parseBusca` | site ao vivo | 21 respostas da busca lidas; todo vídeo que tinha prévia virou endereço de player |
-| `parseCards` | ao vivo e página salva | 8 páginas ao vivo + a inicial salva: 64/64 em todas, com título, capa, duração e player |
-| `parsePaginas` | ao vivo e página salva | 1.793 no início, 330 em MILF, 8 em PervMom, 10 em Cory Chase |
-| `parseVideo` | ao vivo e página salva | 3 vídeos, um de cada player (XtremeStream, PeePlayer, MixDrop) |
-| `parseListaAZ` | páginas salvas | 955 tags, 13.125 atrizes/atores, 2.066 estúdios |
-| `parseRedes` | página salva | 149 redes, 1.626 estúdios, 286 sem rede |
+| `parseCards` | ao vivo e página salva | 13 listas ao vivo + a inicial salva: todos os cards com player |
+| `parsePaginas` | ao vivo e página salva | total certo em todas as listas acima |
+| `parseVideo` | ao vivo e página salva | 17 vídeos (XtremeStream, PeePlayer e MixDrop): título, player, capa, data, estúdio e atriz em todos |
+| `parseListaAZ` | ao vivo e páginas salvas | 955 tags, 13.125 atrizes/atores, 2.066 estúdios |
+| `parseRedes` | ao vivo e página salva | 149 redes, 1.626 estúdios, 286 sem rede |
+| `tipoDoPlayer` | ao vivo | 10 de 10: 2 fora do ar, 5 `ftk`, 1 `antigo`, 2 códigos inventados |
 
 Na página **salva** do vídeo, capa, data e duração vêm vazias, porque o arquivo não inclui o cabeçalho da página. No HTML do servidor vêm certas.
 
@@ -478,13 +511,25 @@ function parseRedes(doc) {
     semRede: [...doc.querySelectorAll('#pgm .pgm-ostali li > a')].map(est),
   };
 }
+
+// 7) Página do player do XtremeStream (index.php?data=...). Recebe o HTML e diz o que fazer.
+function tipoDoPlayer(html) {
+  if (/temporarily unavailable/i.test(html)) return 'fora-do-ar';   // o site trocou o vídeo por um aviso de 7 s
+  if (/XSFTK\.boot\(/.test(html)) return 'ftk';                      // criptografado (a maioria)
+  if (/m3u8_loader_url\s*=/.test(html)) return 'antigo';
+  return 'desconhecido';
+}
 ```
 
 ---
 
-## 14. O que falta testar
+## 14. O que estava pendente e o resultado
 
-1. ⚠️ `/pg-search.php` e `admin-ajax.php` **de dentro do app** (Kototoro). Testei só pelo navegador, sem cookies. O `/wp-json` já funciona no app, então deve dar certo, mas é o primeiro teste a fazer.
-2. ⚠️ Tocar um vídeo com o player montado pela prévia (seção 9). Os endereços são idênticos, mas não dei play por eles no app.
-3. ⚠️ Vídeo com MixDrop no Kototoro.
-4. ⚠️ Página 2 em diante com `?orderby=` no HTML. Não insisti por causa da verificação do Cloudflare, e o `sort` da busca resolve o mesmo problema.
+| Dúvida da versão 1 | Resultado |
+|---|---|
+| A busca nova funciona fora do navegador? | ✅ Sim, sem cookie e de outra rede |
+| O player montado pela prévia toca? | ✅ Sim, e é o vídeo certo (57 de 57) |
+| Vídeos do MixDrop abrem? | ❌ Não. Os 7 foram apagados na origem |
+| Página 2 com `?orderby=`? | ❌ Bloqueada pelo Cloudflare. Usar o `sort` da busca |
+
+**Só não dá para testar daqui:** o app Kototoro em si. A extensão instalada ainda não usa esses endereços novos, então isso só se testa com uma versão nova dela.
